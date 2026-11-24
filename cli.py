@@ -260,6 +260,21 @@ def _strip_reasoning_tags(text: str) -> str:
         cleaned,
         flags=re.IGNORECASE,
     )
+    # Inkling 2 message framing leaked by servers without a native parser
+    # (mirrors run_agent.py::_strip_think_blocks case 4): drop the thinking
+    # segment, then unwrap the text segment's control tokens.
+    if "<|content_thinking|>" in cleaned or "<|message_model|>" in cleaned:
+        cleaned = re.sub(
+            r'<\|message_model\|>\s*<\|content_thinking\|>.*?(?:<\|end_message\|>|$)',
+            '',
+            cleaned,
+            flags=re.DOTALL,
+        )
+        cleaned = re.sub(
+            r'<\|(?:message_model|content_text|end_message|content_model_end_sampling)\|>',
+            '',
+            cleaned,
+        )
     return cleaned.strip()
 
 

@@ -66,3 +66,26 @@ class TestToolCallStripping:
 
     def test_plain_text_unchanged(self):
         assert _strip_reasoning_tags("just text") == "just text"
+
+
+class TestInklingFraming:
+    """Inkling 2 control tokens leaked by mlx_lm.server (no native parser)."""
+
+    def test_thinking_and_text_segments(self):
+        text = (
+            "<|message_model|><|content_thinking|>The user wants X.<|end_message|>"
+            "<|message_model|><|content_text|>MLX OK<|end_message|>"
+        )
+        assert _strip_reasoning_tags(text) == "MLX OK"
+
+    def test_unterminated_thinking_dropped(self):
+        text = "<|message_model|><|content_thinking|>still streaming"
+        assert _strip_reasoning_tags(text) == ""
+
+    def test_text_only_segment_unwrapped(self):
+        text = "<|message_model|><|content_text|>Plain answer<|end_message|>"
+        assert _strip_reasoning_tags(text) == "Plain answer"
+
+    def test_prose_mention_without_framing_preserved(self):
+        text = "The <|end_message|> token is mentioned in prose"
+        assert _strip_reasoning_tags(text) == text

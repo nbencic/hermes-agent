@@ -21,6 +21,62 @@ def _drive(scrubber: StreamingThinkScrubber, deltas: list[str]) -> str:
     return "".join(out)
 
 
+_INK_THINK = "<|message_model|><|content_thinking|>The user wants X.<|end_message|>"
+_INK_TEXT = "<|message_model|><|content_text|>MLX OK<|end_message|>"
+
+
+class TestInklingFraming:
+    """Inkling 2 control tokens leaked by servers without a native parser."""
+
+    def test_whole_response_single_delta(self) -> None:
+        assert _drive(StreamingThinkScrubber(), [_INK_THINK + _INK_TEXT]) == "MLX OK"
+
+    def test_text_only_segment(self) -> None:
+        assert _drive(StreamingThinkScrubber(), [_INK_TEXT]) == "MLX OK"
+
+    def test_thinking_only_then_flush(self) -> None:
+        assert _drive(StreamingThinkScrubber(), [_INK_THINK]) == ""
+
+    def test_unterminated_thinking_dropped_at_flush(self) -> None:
+        deltas = ["<|message_model|><|content_thinking|>still ", "going"]
+        assert _drive(StreamingThinkScrubber(), deltas) == ""
+
+    def test_tokens_split_mid_token_across_deltas(self) -> None:
+        deltas = [
+            "<|message_mo", "del|><|content_th", "inking|>The user ",
+            "wants X.<|end_mes", "sage|><|message_model|><|content_t",
+            "ext|>MLX", " OK<|end_", "message|>",
+        ]
+        assert _drive(StreamingThinkScrubber(), deltas) == "MLX OK"
+
+    def test_char_by_char(self) -> None:
+        assert _drive(StreamingThinkScrubber(), list(_INK_THINK + _INK_TEXT)) == "MLX OK"
+
+    def test_end_sampling_token_removed(self) -> None:
+        text = _INK_TEXT + "<|content_model_end_sampling|>"
+        assert _drive(StreamingThinkScrubber(), [text]) == "MLX OK"
+
+    def test_prose_mention_without_framing_preserved(self) -> None:
+        text = "The <|end_message|> token is mentioned in prose"
+        assert _drive(StreamingThinkScrubber(), [text]) == text
+
+    def test_innocent_partial_token_flushed(self) -> None:
+        # "<|" could start a token; at flush it turns out to be prose.
+        assert _drive(StreamingThinkScrubber(), ["a <|"]) == "a <|"
+
+    def test_interleaves_with_think_tags(self) -> None:
+        text = _INK_THINK + "<|message_model|><|content_text|><think>x</think>Answer<|end_message|>"
+        assert _drive(StreamingThinkScrubber(), [text]) == "Answer"
+
+    def test_reset_clears_inkling_state(self) -> None:
+        s = StreamingThinkScrubber()
+        s.feed("<|message_model|><|content_thinking|>half")
+        s.reset()
+        assert _drive(s, ["clean"]) == "clean"
+        # After reset, no framing has been seen: a bare end token is prose.
+        assert _drive(StreamingThinkScrubber(), ["x <|end_message|> y"]) == "x <|end_message|> y"
+
+
 class TestClosedPairs:
     """Closed <tag>...</tag> pairs are always stripped, regardless of boundary."""
 
@@ -169,9 +225,11 @@ class TestResetAndReentry:
     def test_reset_clears_buffered_partial_tag(self) -> None:
         s = StreamingThinkScrubber()
         s.feed("word<")
-        assert s._buf == "<"
+        # "<" is a possible prefix of both an angle-bracket tag and an
+        # Inkling control token; whichever stage holds it, it is held.
+        assert s._buf + s._ink_buf == "<"
         s.reset()
-        assert s._buf == ""
+        assert s._buf == "" and s._ink_buf == ""
         assert _drive(s, ["fresh content"]) == "fresh content"
 
 

@@ -44,6 +44,19 @@ Tag variants handled (case-insensitive):
   ``<think>``, ``<thinking>``, ``<reasoning>``, ``<thought>``,
   ``<REASONING_SCRATCHPAD>``.
 
+Inkling 2 message framing (case-sensitive control tokens) is handled by
+a pre-stage that runs on every delta before the tag machine.  Servers
+without a native Inkling parser (e.g. ``mlx_lm.server``) stream::
+
+    <|message_model|><|content_thinking|>…<|end_message|>
+    <|message_model|><|content_text|>…<|end_message|>
+
+The thinking segment is discarded; the framing tokens around the text
+segment are removed and the text passes through.  A bare
+``<|end_message|>`` is only removed once framing has been seen in the
+stream, so prose that mentions the token survives — the same rule as
+``_strip_think_blocks`` case 4.
+
 Block-boundary rule for opens: an opening tag is only treated as a
 reasoning-block opener when it appears at the start of the stream,
 after a newline (optionally followed by whitespace), or when only
@@ -92,16 +105,34 @@ class StreamingThinkScrubber:
     # Pre-compute the longest tag (for partial-tag hold-back bound).
     _MAX_TAG_LEN: int = max(len(tag) for tag in _OPEN_TAGS + _CLOSE_TAGS)
 
+    # Inkling 2 control tokens (case-sensitive).  THINK_OPEN starts a
+    # discarded segment that ends at END; the others are framing noise.
+    _INK_THINK_OPEN = "<|content_thinking|>"
+    _INK_END = "<|end_message|>"
+    _INK_FRAMING: Tuple[str, ...] = (
+        "<|message_model|>",
+        "<|content_text|>",
+        "<|content_model_end_sampling|>",
+    )
+    _INK_TOKENS: Tuple[str, ...] = (_INK_THINK_OPEN, _INK_END) + _INK_FRAMING
+    _INK_MAX_LEN: int = max(len(t) for t in _INK_TOKENS)
+
     def __init__(self) -> None:
         self._in_block: bool = False
         self._buf: str = ""
         self._last_emitted_ended_newline: bool = True
+        self._ink_in_think: bool = False
+        self._ink_buf: str = ""
+        self._ink_seen_framing: bool = False
 
     def reset(self) -> None:
         """Reset all state.  Call at the top of every new turn."""
         self._in_block = False
         self._buf = ""
         self._last_emitted_ended_newline = True
+        self._ink_in_think = False
+        self._ink_buf = ""
+        self._ink_seen_framing = False
 
     def feed(self, text: str) -> str:
         """Feed one delta; return the scrubbed visible portion.
@@ -110,6 +141,74 @@ class StreamingThinkScrubber:
         content or is being held back pending resolution of a partial
         tag at the boundary.
         """
+        if not text:
+            return ""
+        return self._feed_tags(self._ink_feed(text))
+
+    def _ink_feed(self, text: str) -> str:
+        """Inkling 2 framing pre-stage: strip control tokens, drop thinking.
+
+        Returns the text that should continue into the tag machine.
+        Partial tokens at the tail are held in ``_ink_buf`` until the
+        next delta (or ``flush``) resolves them.
+        """
+        buf = self._ink_buf + text
+        self._ink_buf = ""
+        out: list[str] = []
+        while buf:
+            if self._ink_in_think:
+                end = buf.find(self._INK_END)
+                if end == -1:
+                    held = self._ink_partial_suffix(buf, (self._INK_END,))
+                    self._ink_buf = buf[-held:] if held else ""
+                    return "".join(out)
+                buf = buf[end + len(self._INK_END):]
+                self._ink_in_think = False
+                continue
+            idx, tok = self._ink_first_token(buf)
+            if idx == -1:
+                held = self._ink_partial_suffix(buf, self._INK_TOKENS)
+                if held:
+                    out.append(buf[:-held])
+                    self._ink_buf = buf[-held:]
+                else:
+                    out.append(buf)
+                return "".join(out)
+            if idx:
+                out.append(buf[:idx])
+            buf = buf[idx + len(tok):]
+            if tok == self._INK_THINK_OPEN:
+                self._ink_in_think = True
+                self._ink_seen_framing = True
+            elif tok == self._INK_END:
+                if not self._ink_seen_framing:
+                    out.append(tok)  # prose mention, no framing seen
+            else:
+                self._ink_seen_framing = True
+        return "".join(out)
+
+    @classmethod
+    def _ink_first_token(cls, buf: str) -> Tuple[int, str]:
+        best_idx, best_tok = -1, ""
+        for tok in cls._INK_TOKENS:
+            i = buf.find(tok)
+            if i != -1 and (best_idx == -1 or i < best_idx):
+                best_idx, best_tok = i, tok
+        return best_idx, best_tok
+
+    @classmethod
+    def _ink_partial_suffix(cls, buf: str, tokens: Tuple[str, ...]) -> int:
+        """Longest buf-suffix that is a proper prefix of any token (case-sensitive)."""
+        max_check = min(len(buf), cls._INK_MAX_LEN - 1)
+        for i in range(max_check, 0, -1):
+            suffix = buf[-i:]
+            for tok in tokens:
+                if len(tok) > i and tok.startswith(suffix):
+                    return i
+        return 0
+
+    def _feed_tags(self, text: str) -> str:
+        """Angle-bracket reasoning-tag state machine (see class docstring)."""
         if not text:
             return ""
         buf = self._buf + text
@@ -209,18 +308,28 @@ class StreamingThinkScrubber:
         truncated answer.  Otherwise the held-back partial-tag tail is
         emitted verbatim (it turned out not to be a real tag prefix).
         """
+        # Inkling pre-stage first: an unterminated thinking segment is
+        # discarded; an innocent held-back partial token flows on into
+        # the tag machine before its own flush.
+        pre = ""
+        if self._ink_in_think:
+            self._ink_buf = ""
+            self._ink_in_think = False
+        elif self._ink_buf:
+            held, self._ink_buf = self._ink_buf, ""
+            pre = self._feed_tags(held)
         if self._in_block:
             self._buf = ""
             self._in_block = False
-            return ""
+            return pre
         tail = self._buf
         self._buf = ""
         if not tail:
-            return ""
+            return pre
         tail = self._strip_orphan_close_tags(tail)
         if tail:
             self._last_emitted_ended_newline = tail.endswith("\n")
-        return tail
+        return pre + tail
 
     # ── internal helpers ───────────────────────────────────────────────
 

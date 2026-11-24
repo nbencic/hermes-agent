@@ -301,6 +301,21 @@ class TestStripThinkBlocks:
         assert "</think>" not in result
         assert "actual answer" in result
 
+    def test_inkling_framing_thinking_dropped_text_unwrapped(self, agent):
+        text = (
+            "<|message_model|><|content_thinking|>The user wants X.<|end_message|>"
+            "<|message_model|><|content_text|>MLX OK<|end_message|>"
+        )
+        assert agent._strip_think_blocks(text) == "MLX OK"
+
+    def test_inkling_unterminated_thinking_dropped(self, agent):
+        text = "<|message_model|><|content_thinking|>still streaming"
+        assert agent._strip_think_blocks(text) == ""
+
+    def test_inkling_prose_mention_preserved(self, agent):
+        text = "The <|end_message|> token is mentioned in prose"
+        assert agent._strip_think_blocks(text) == text
+
     def test_orphaned_closing_thinking_tag(self, agent):
         result = agent._strip_think_blocks("reasoning</thinking>answer")
         assert "</thinking>" not in result

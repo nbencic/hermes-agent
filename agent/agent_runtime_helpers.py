@@ -577,6 +577,24 @@ def strip_think_blocks(agent, content: str) -> str:
         content,
         flags=re.IGNORECASE,
     )
+    # 4. Inkling 2 (Thinking Machines) message framing. Servers without a
+    #    native parser (e.g. mlx_lm.server) stream the raw control tokens:
+    #      <|message_model|><|content_thinking|>…<|end_message|>
+    #      <|message_model|><|content_text|>…<|end_message|>
+    #    Drop the thinking segment (closed or unterminated), then unwrap
+    #    the text segment by removing the remaining <|…|> control tokens.
+    if "<|content_thinking|>" in content or "<|message_model|>" in content:
+        content = re.sub(
+            r'<\|message_model\|>\s*<\|content_thinking\|>.*?(?:<\|end_message\|>|$)',
+            '',
+            content,
+            flags=re.DOTALL,
+        )
+        content = re.sub(
+            r'<\|(?:message_model|content_text|end_message|content_model_end_sampling)\|>',
+            '',
+            content,
+        )
     return content
 
 
