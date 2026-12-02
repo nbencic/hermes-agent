@@ -1052,10 +1052,19 @@ function updateBootProgress(update, options = {}) {
   }
 
   if (update.message) {
-    rememberLog(`[boot] ${update.message}`)
+    rememberLog(`[boot ${bootClockLabel()}] ${update.message}`)
   }
 
   broadcastBootProgress()
+}
+
+// Wall clock plus seconds since the Electron main process started, so boot
+// stages in desktop.log can be timed and lined up with agent.log.
+function bootClockLabel() {
+  const now = new Date()
+  const pad = (n, w = 2) => String(n).padStart(w, '0')
+  const wall = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}.${pad(now.getMilliseconds(), 3)}`
+  return `${wall} +${process.uptime().toFixed(2)}s`
 }
 
 async function advanceBootProgress(phase, message, progress) {
@@ -3294,22 +3303,40 @@ function closePreviewWatchers() {
   }
 }
 
-async function waitForHermes(baseUrl, token) {
+// A backend without /api/health (an older checkout or a `hermes` on PATH)
+// answers 404, or falls through to the SPA and answers HTML.
+function isMissingEndpointError(error) {
+  const message = String(error?.message || '')
+  return message.startsWith('404') || message.includes('but got HTML')
+}
+
+// Local backends announce their port only after the server is bound, so the
+// first probe almost always succeeds; poll fast and hit the cheap /api/health.
+// Remote backends keep /api/status, which every backend version serves.
+async function waitForHermes(baseUrl, token, options = {}) {
   const deadline = Date.now() + 45_000
+  const retryMs = options.retryMs ?? 500
+  let probePath = options.path || '/api/status'
   let lastError = null
 
   while (Date.now() < deadline) {
     try {
-      await fetchJson(`${baseUrl}/api/status`, token)
+      await fetchJson(`${baseUrl}${probePath}`, token)
       return
     } catch (error) {
       lastError = error
-      await new Promise(resolve => setTimeout(resolve, 500))
+      if (probePath !== '/api/status' && isMissingEndpointError(error)) {
+        probePath = '/api/status'
+        continue
+      }
+      await new Promise(resolve => setTimeout(resolve, retryMs))
     }
   }
 
   throw new Error(`Hermes backend did not become ready: ${lastError?.message || 'timeout'}`)
 }
+
+const LOCAL_READY_PROBE = { path: '/api/health', retryMs: 100 }
 
 function getWindowButtonPosition() {
   if (!IS_MAC) return null
@@ -4787,7 +4814,7 @@ async function spawnPoolBackend(profile, entry) {
   entry.port = port
 
   const baseUrl = `http://127.0.0.1:${port}`
-  await Promise.race([waitForHermes(baseUrl, token), startFailed])
+  await Promise.race([waitForHermes(baseUrl, token, LOCAL_READY_PROBE), startFailed])
   ready = true
   const authToken = await adoptServedDashboardToken(baseUrl, token, {
     childAlive: () => child.exitCode === null && !child.killed,
@@ -4944,6 +4971,7 @@ async function startHermes() {
 
     await advanceBootProgress('backend.spawn', `Starting Hermes backend via ${backend.label}`, 84)
     rememberLog(`Starting Hermes backend via ${backend.label}`)
+    const spawnStartedAt = Date.now()
 
     hermesProcess = spawn(
       backend.command,
@@ -5024,16 +5052,22 @@ async function startHermes() {
     await advanceBootProgress('backend.port', 'Waiting for Hermes backend to launch', 86)
     // Discover the ephemeral port the child bound to
     const port = await Promise.race([waitForDashboardPort(hermesProcess), backendStartFailed])
+    const portAnnouncedAt = Date.now()
 
     const baseUrl = `http://127.0.0.1:${port}`
     await advanceBootProgress('backend.wait', 'Waiting for Hermes backend to become ready', 90)
-    await Promise.race([waitForHermes(baseUrl, token), backendStartFailed])
+    await Promise.race([waitForHermes(baseUrl, token, LOCAL_READY_PROBE), backendStartFailed])
+    const probeOkAt = Date.now()
     backendReady = true
     const authToken = await adoptServedDashboardToken(baseUrl, token, {
       // The exit/error handlers null hermesProcess when the child dies.
       childAlive: () => hermesProcess !== null && hermesProcess.exitCode === null && !hermesProcess.killed,
       rememberLog
     })
+    rememberLog(
+      `[boot] backend timings: spawn to port ${portAnnouncedAt - spawnStartedAt}ms, ` +
+        `readiness probe ${probeOkAt - portAnnouncedAt}ms, token ${Date.now() - probeOkAt}ms`
+    )
     updateBootProgress({
       phase: 'backend.ready',
       message: 'Hermes backend is ready. Finalizing desktop startup',

@@ -540,6 +540,44 @@ class TestWebServerEndpoints:
         resp = self.client.get("/api/profiles/sessions?archived=bogus")
         assert resp.status_code == 400
 
+    def test_profiles_sessions_rows_omit_system_prompt(self):
+        """Sidebar rows drop the full system prompt (98% of the payload, never
+        read by a list consumer); the single-session endpoint keeps it."""
+        from hermes_state import SessionDB
+
+        db = SessionDB()
+        try:
+            db.create_session(session_id="big-prompt", source="cli")
+            db.update_system_prompt("big-prompt", "x" * 50_000)
+            db.append_message(session_id="big-prompt", role="user", content="hi")
+        finally:
+            db.close()
+
+        resp = self.client.get("/api/profiles/sessions?limit=20&min_messages=0")
+        assert resp.status_code == 200
+        row = next(s for s in resp.json()["sessions"] if s["id"] == "big-prompt")
+        assert "system_prompt" not in row
+        assert row["profile"] == "default"
+        assert len(resp.content) < 20_000
+
+    def test_health_is_public_and_cheap(self, monkeypatch):
+        """/api/health answers without a session token and without touching
+        the session DB or gateway config (it is the desktop readiness poll)."""
+        import hermes_state
+
+        def _boom(*_a, **_k):
+            raise AssertionError("health must not open the session DB")
+
+        monkeypatch.setattr(hermes_state, "SessionDB", _boom)
+        from starlette.testclient import TestClient
+        from hermes_cli.web_server import app
+
+        resp = TestClient(app).get("/api/health")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True
+        assert body["version"]
+
     def test_sessions_endpoint_reads_requested_profile(self):
         """The machine dashboard's global profile switcher must retarget
         the Sessions page, not just config/skills/model pages."""
@@ -5545,6 +5583,10 @@ class TestDesktopCronTicker:
         called = threading.Event()
         monkeypatch.setattr(sched, "tick", lambda *a, **k: called.set())
         monkeypatch.setenv("HERMES_DESKTOP", "1")
+        # The first tick is delayed so it stays out of the desktop's boot; the
+        # delay itself is covered in test_dashboard_boot_speed.py.
+        from hermes_cli import web_server
+        monkeypatch.setattr(web_server, "_DESKTOP_CRON_FIRST_TICK_DELAY_S", 0)
 
         with self._client():
             assert called.wait(3.0), "expected cron tick under HERMES_DESKTOP=1"

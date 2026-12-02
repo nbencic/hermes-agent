@@ -37,6 +37,9 @@ PUBLIC_API_PATHS: frozenset[str] = frozenset({
     # liveness probe in
     # ``docs/agent-dashboard-public-url-contract.md`` (NAS side).
     "/api/status",
+    # Bare readiness probe for the desktop's freshly spawned backend.
+    # Returns only {"ok": true, "version": ...}.
+    "/api/health",
     # Read-only config-defaults / schema feeds for the SPA's Config page.
     "/api/config/defaults",
     "/api/config/schema",

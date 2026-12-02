@@ -198,6 +198,10 @@ export function DesktopController() {
   const busyRef = useRef(false)
   const creatingSessionRef = useRef(false)
   const refreshSessionsRequestRef = useRef(0)
+  // In-flight sidebar load, keyed by what it fetched. Boot starts one load and
+  // the gateway-open effect fires another a moment later; joining lets them
+  // share a single request instead of fetching the same page twice.
+  const sessionsInFlightRef = useRef<{ key: string; promise: Promise<void> } | null>(null)
 
   const gatewayState = useStore($gatewayState)
   const activeSessionId = useStore($activeSessionId)
@@ -423,7 +427,7 @@ export function DesktopController() {
     }
   }, [])
 
-  const refreshSessions = useCallback(async () => {
+  const loadSessionsPage = useCallback(async () => {
     const requestId = refreshSessionsRequestRef.current + 1
     refreshSessionsRequestRef.current = requestId
     setSessionsLoading(true)
@@ -442,7 +446,10 @@ export function DesktopController() {
       // Scope the fetch to the active profile (not always 'all') so a profile
       // with few recent sessions isn't windowed out of the cross-profile
       // recency page — the empty-history-on-profile-switch bug.
-      const sessionProfile = profileScope === ALL_PROFILES ? 'all' : profileScope
+      // Read the store, not the render's `profileScope`: boot calls this right
+      // after setting the active profile, before React has re-rendered.
+      const scope = $profileScope.get()
+      const sessionProfile = scope === ALL_PROFILES ? 'all' : scope
 
       const result = await listAllProfileSessions(limit, 1, 'exclude', 'recent', sessionProfile, {
         excludeSources: SIDEBAR_EXCLUDED_SOURCES
@@ -462,7 +469,42 @@ export function DesktopController() {
     void refreshCronSessions()
     void refreshCronJobs()
     void refreshMessagingSessions()
+    // `profileScope` is read from the store inside, but stays a dependency on
+    // purpose: a new callback identity on scope change is what re-runs the
+    // effects that reload the sidebar for the new profile.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [profileScope, refreshCronSessions, refreshCronJobs, refreshMessagingSessions])
+
+  // `joinInFlight`: reuse an identical load that is already running instead of
+  // starting another. Only for "make sure the list is loaded" callers (boot,
+  // gateway open). Callers reacting to a mutation omit it, so they always get a
+  // fresh fetch that wins via the request-id guard.
+  const refreshSessions = useCallback(
+    (options?: { joinInFlight?: boolean }): Promise<void> => {
+      const key = `${$profileScope.get()}|${$sessionsLimit.get()}`
+      const inFlight = sessionsInFlightRef.current
+
+      if (options?.joinInFlight === true && inFlight && inFlight.key === key) {
+        return inFlight.promise
+      }
+
+      const promise = loadSessionsPage()
+      const entry = { key, promise }
+      sessionsInFlightRef.current = entry
+      void promise
+        .catch(() => undefined)
+        .finally(() => {
+          if (sessionsInFlightRef.current === entry) {
+            sessionsInFlightRef.current = null
+          }
+        })
+
+      return promise
+    },
+    // Same as loadSessionsPage: profileScope keeps the identity scope-bound.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [profileScope, loadSessionsPage]
+  )
 
   const loadMoreSessions = useCallback(() => {
     bumpSessionsLimit()
@@ -839,7 +881,7 @@ export function DesktopController() {
     if (gatewayState === 'open') {
       void refreshCurrentModel()
       void refreshActiveProfile()
-      void refreshSessions().catch(() => undefined)
+      void refreshSessions({ joinInFlight: true }).catch(() => undefined)
     }
   }, [gatewayState, refreshCurrentModel, refreshSessions])
 

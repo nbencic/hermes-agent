@@ -63,6 +63,11 @@ except ModuleNotFoundError:
 
 import os
 import sys
+import time as _boot_clock
+
+# Earliest point this module can timestamp. The dashboard's boot timing log
+# line measures from here.
+_MAIN_IMPORT_STARTED = _boot_clock.perf_counter()
 
 
 def _set_process_title() -> None:
@@ -10798,6 +10803,8 @@ def cmd_dashboard(args):
         else:
             os.execvpe(sys.executable, reexec_argv, env)
 
+    boot_marks: list[tuple[str, float]] = [("cli", _boot_clock.perf_counter())]
+
     # Attach gui.log early so dashboard startup/build failures are captured in
     # the same logs directory as every other Hermes surface.
     try:
@@ -10820,11 +10827,12 @@ def cmd_dashboard(args):
         print(f"Import error: {e}")
         sys.exit(1)
 
-    # Seed bundled skills on first dashboard launch so the desktop GUI's
-    # skills picker / agent skill discovery sees the bundled library.
-    # cmd_chat does this in its own pre-dispatch block; the dashboard
-    # backend is the desktop's primary entrypoint and needs the same.
-    _sync_bundled_skills_quietly()
+    boot_marks.append(("server deps", _boot_clock.perf_counter()))
+
+    # Seeding bundled skills (so the skills picker / agent skill discovery
+    # sees the bundled library on first launch) runs in a background thread
+    # once the server is listening: see _dashboard_after_ready. On a normal
+    # launch the sync is a manifest no-op, so nothing waits on it.
 
     if "HERMES_WEB_DIST" not in os.environ and not getattr(args, "skip_build", False):
         if not _build_web_ui(PROJECT_ROOT / "web", fatal=True):
@@ -10860,6 +10868,7 @@ def cmd_dashboard(args):
         # log and proceed; the gate's fail-closed branch will surface
         # the missing-provider state if it matters.
         print(f"⚠ Plugin discovery failed: {exc}", file=sys.stderr)
+    boot_marks.append(("plugins", _boot_clock.perf_counter()))
 
     # Desktop chat uses the dashboard's in-process /api/ws gateway, which builds
     # agents via tui_gateway.server._make_agent.  That path only snapshots the
@@ -10882,6 +10891,7 @@ def cmd_dashboard(args):
         )
 
     from hermes_cli.web_server import start_server
+    boot_marks.append(("server import", _boot_clock.perf_counter()))
 
     # The in-browser Chat tab (the embedded TUI over PTY/WebSocket) is always
     # available — the desktop app and the dashboard's own Chat tab both rely on
@@ -10892,7 +10902,54 @@ def cmd_dashboard(args):
         open_browser=not args.no_open,
         allow_public=getattr(args, "insecure", False),
         initial_profile=getattr(args, "open_profile", "") or "",
+        on_ready=lambda: _dashboard_after_ready(boot_marks),
     )
+
+
+# Seconds to wait after the server is listening before pre-importing the agent
+# stack, so the warm-up does not compete with the desktop's first requests.
+_AGENT_PREWARM_DELAY_S = 3.0
+
+
+def _log_dashboard_boot_timings(boot_marks: list[tuple[str, float]]) -> None:
+    """One INFO line per dashboard start: where the time before listening went."""
+    now = _boot_clock.perf_counter()
+    marks = list(boot_marks) + [("bind", now)]
+    parts = []
+    prev = _MAIN_IMPORT_STARTED
+    for name, t in marks:
+        parts.append(f"{name} {round((t - prev) * 1000)}ms")
+        prev = t
+    logger.info(
+        "dashboard boot: ready %dms after CLI import (%s)",
+        round((now - _MAIN_IMPORT_STARTED) * 1000),
+        ", ".join(parts),
+    )
+
+
+def _dashboard_background_warmup() -> None:
+    """Post-listen work that must not delay the first request."""
+    _sync_bundled_skills_quietly()
+    # The first chat turn imports run_agent and its tool stack (0.3-0.4 s).
+    # Doing it here, off the request path, takes that off the first message.
+    _boot_clock.sleep(_AGENT_PREWARM_DELAY_S)
+    try:
+        import run_agent  # noqa: F401
+    except Exception:
+        logger.debug("agent pre-warm import failed", exc_info=True)
+
+
+def _dashboard_after_ready(boot_marks: list[tuple[str, float]]) -> None:
+    """Called by start_server right after it announces the bound port."""
+    try:
+        _log_dashboard_boot_timings(boot_marks)
+    except Exception:
+        logger.debug("dashboard boot timing log failed", exc_info=True)
+    threading.Thread(
+        target=_dashboard_background_warmup,
+        name="dashboard-warmup",
+        daemon=True,
+    ).start()
 
 
 def cmd_dashboard_register(args):

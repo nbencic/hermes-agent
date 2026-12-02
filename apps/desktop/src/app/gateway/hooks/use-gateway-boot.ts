@@ -47,7 +47,7 @@ interface GatewayBootOptions {
   ) => void
   onGatewayReady: (gateway: HermesGateway | null) => void
   refreshHermesConfig: () => Promise<void>
-  refreshSessions: () => Promise<void>
+  refreshSessions: (options?: { joinInFlight?: boolean }) => Promise<void>
 }
 
 export function useGatewayBoot({
@@ -352,6 +352,13 @@ export function useGatewayBoot({
           $activeGatewayProfile.set('default')
         }
 
+        // The sidebar list is plain HTTP through the main process, so start it
+        // now (the profile scope is final) and let it overlap the cwd and
+        // config loads below. Joins the load the gateway-open effect may
+        // already have started for the same scope. Awaited further down.
+        const sessionsLoad = callbacksRef.current.refreshSessions({ joinInFlight: true })
+        sessionsLoad.catch(() => undefined)
+
         setDesktopBootStep({
           phase: 'renderer.config',
           message: translateNow('boot.steps.loadingSettings'),
@@ -374,7 +381,7 @@ export function useGatewayBoot({
           message: translateNow('boot.steps.loadingSessions'),
           progress: 99
         })
-        await callbacksRef.current.refreshSessions()
+        await sessionsLoad
         completeDesktopBoot()
         bootCompleted = true
       } catch (err) {

@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -104,7 +104,16 @@ _log = logging.getLogger(__name__)
 # when the same module is used across TestClient instances or uvicorn reloads.
 # ---------------------------------------------------------------------------
 
-def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60) -> None:
+# The first desktop cron tick waits this long, so jobs that are due at launch
+# (and the scheduler import) do not compete with the window's first requests.
+_DESKTOP_CRON_FIRST_TICK_DELAY_S = 15
+
+
+def _start_desktop_cron_ticker(
+    stop_event: "threading.Event",
+    interval: int = 60,
+    first_tick_delay: Optional[float] = None,
+) -> None:
     """Tick the cron scheduler from inside the desktop dashboard backend.
 
     The scheduler tick loop normally lives in ``hermes gateway run`` — but the
@@ -116,10 +125,18 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
     file lock, so this never double-fires alongside a real gateway on the same
     HERMES_HOME — whichever process grabs the lock first wins the tick.
     """
+    if first_tick_delay is None:
+        first_tick_delay = _DESKTOP_CRON_FIRST_TICK_DELAY_S
+    _log.info(
+        "Desktop cron ticker started (interval=%ds, first tick in %ss)",
+        interval, first_tick_delay,
+    )
+    # Short delay, then tick once (catches jobs due at launch), then on the
+    # interval.
+    if first_tick_delay > 0 and stop_event.wait(first_tick_delay):
+        return
     from cron.scheduler import tick as cron_tick
 
-    _log.info("Desktop cron ticker started (interval=%ds)", interval)
-    # Tick once up front (catches jobs due at launch), then on the interval.
     while not stop_event.is_set():
         try:
             cron_tick(verbose=False, sync=False)
@@ -1608,8 +1625,25 @@ async def fs_default_cwd():
     return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
 
 
+@app.get("/api/health")
+async def get_health():
+    """Cheap readiness probe: no disk, no database, no config parse.
+
+    The desktop polls this while waiting for a freshly spawned local backend.
+    ``/api/status`` opens state.db and loads the gateway config, which is too
+    much work to repeat on every readiness poll.
+    """
+    return {"ok": True, "version": __version__}
+
+
 @app.get("/api/status")
 async def get_status():
+    # Everything below is synchronous disk work (config version check,
+    # state.db read, gateway config load). Keep it off the event loop.
+    return await asyncio.to_thread(_build_status)
+
+
+def _build_status() -> Dict[str, Any]:
     current_ver, latest_ver = check_config_version()
 
     # --- Gateway liveness detection ---
@@ -1621,10 +1655,7 @@ async def get_status():
     remote_health_body: dict | None = None
 
     if not gateway_running and _GATEWAY_HEALTH_URL:
-        loop = asyncio.get_running_loop()
-        alive, remote_health_body = await loop.run_in_executor(
-            None, _probe_gateway_health
-        )
+        alive, remote_health_body = _probe_gateway_health()
         if alive:
             gateway_running = True
             # PID from the remote container (display only — not locally valid)
@@ -2785,57 +2816,68 @@ async def get_profiles_sessions(
     # requested page. Capped so a huge profile can't blow up the response.
     per_profile = min(max(limit + offset, limit), 500)
 
-    merged: List[Dict[str, Any]] = []
-    total = 0
-    profile_totals: Dict[str, int] = {}
-    errors: List[Dict[str, str]] = []
-    now = time.time()
-    for name, home in targets:
-        db_path = Path(home) / "state.db"
-        if not db_path.exists():
-            continue
-        try:
-            # Read-only: this loop runs on every sidebar refresh, so it must
-            # never DDL/write-lock another profile's live DB (see SessionDB
-            # read_only docstring).
-            db = SessionDB(db_path=db_path, read_only=True)
-        except Exception as exc:
-            errors.append({"profile": name, "error": str(exc)})
-            continue
-        try:
-            rows = db.list_sessions_rich(
-                source=source_filter,
-                exclude_sources=exclude_list or None,
-                limit=per_profile,
-                offset=0,
-                min_message_count=min_message_count,
-                include_archived=include_archived,
-                archived_only=archived_only,
-                order_by_last_active=order == "recent",
-            )
-            profile_total = db.session_count(
-                source=source_filter,
-                exclude_sources=exclude_list or None,
-                min_message_count=min_message_count,
-                include_archived=include_archived,
-                archived_only=archived_only,
-                exclude_children=True,
-            )
-            total += profile_total
-            profile_totals[name] = profile_total
-            for s in rows:
-                s["profile"] = name
-                s["is_default_profile"] = name == "default"
-                s["is_active"] = (
-                    s.get("ended_at") is None
-                    and (now - s.get("last_active", s.get("started_at", 0))) < 300
+    def _collect() -> Tuple[List[Dict[str, Any]], int, Dict[str, int], List[Dict[str, str]]]:
+        # Runs in a worker thread: each SessionDB is opened, read and closed
+        # here, so SQLite never sees a cross-thread connection and the event
+        # loop never waits on these reads.
+        merged: List[Dict[str, Any]] = []
+        total = 0
+        profile_totals: Dict[str, int] = {}
+        errors: List[Dict[str, str]] = []
+        now = time.time()
+        for name, home in targets:
+            db_path = Path(home) / "state.db"
+            if not db_path.exists():
+                continue
+            try:
+                # Read-only: this loop runs on every sidebar refresh, so it must
+                # never DDL/write-lock another profile's live DB (see SessionDB
+                # read_only docstring).
+                db = SessionDB(db_path=db_path, read_only=True)
+            except Exception as exc:
+                errors.append({"profile": name, "error": str(exc)})
+                continue
+            try:
+                rows = db.list_sessions_rich(
+                    source=source_filter,
+                    exclude_sources=exclude_list or None,
+                    limit=per_profile,
+                    offset=0,
+                    min_message_count=min_message_count,
+                    include_archived=include_archived,
+                    archived_only=archived_only,
+                    order_by_last_active=order == "recent",
                 )
-                s["archived"] = bool(s.get("archived"))
-                merged.append(s)
-        except Exception as exc:
-            errors.append({"profile": name, "error": str(exc)})
-        finally:
-            db.close()
+                profile_total = db.session_count(
+                    source=source_filter,
+                    exclude_sources=exclude_list or None,
+                    min_message_count=min_message_count,
+                    include_archived=include_archived,
+                    archived_only=archived_only,
+                    exclude_children=True,
+                )
+                total += profile_total
+                profile_totals[name] = profile_total
+                for s in rows:
+                    s["profile"] = name
+                    s["is_default_profile"] = name == "default"
+                    s["is_active"] = (
+                        s.get("ended_at") is None
+                        and (now - s.get("last_active", s.get("started_at", 0))) < 300
+                    )
+                    s["archived"] = bool(s.get("archived"))
+                    # The full system prompt is 98% of each row's bytes and no list
+                    # consumer reads it (1.5 MB per 50-row page). Single-session
+                    # endpoints still return it.
+                    s.pop("system_prompt", None)
+                    merged.append(s)
+            except Exception as exc:
+                errors.append({"profile": name, "error": str(exc)})
+            finally:
+                db.close()
+        return merged, total, profile_totals, errors
+
+    merged, total, profile_totals, errors = await asyncio.to_thread(_collect)
 
     sort_key = "last_active" if order == "recent" else "started_at"
     merged.sort(key=lambda s: s.get(sort_key) or s.get("started_at") or 0, reverse=True)
@@ -11939,8 +11981,12 @@ def start_server(
     open_browser: bool = True,
     allow_public: bool = False,
     initial_profile: str = "",
+    on_ready: Optional[Callable[[], None]] = None,
 ):
     """Start the web UI server.
+
+    ``on_ready`` (when set) runs right after the bound port is announced, on
+    the event loop thread, so it must only kick off work, never block.
 
     ``initial_profile`` (when set) is appended to the auto-opened browser
     URL as ``?profile=<name>`` so the SPA's profile switcher preselects it
@@ -12065,6 +12111,11 @@ def start_server(
 
             print(f"HERMES_DASHBOARD_READY port={actual_port}", flush=True)
             print(f"  Hermes Web UI → http://{host}:{actual_port}")
+            if on_ready is not None:
+                try:
+                    on_ready()
+                except Exception:
+                    _log.debug("dashboard on_ready hook failed", exc_info=True)
             _maybe_open_browser(host, actual_port, open_browser, initial_profile)
 
             await server.main_loop()
