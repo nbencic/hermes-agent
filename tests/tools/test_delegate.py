@@ -1338,6 +1338,62 @@ class TestPerSpawnModelOverride(unittest.TestCase):
         self.assertEqual(kwargs["provider"], "custom:subq")
 
 
+    def test_model_inherit_matches_parent_entirely(self):
+        """model='inherit' ignores the config pin for model AND endpoint."""
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "deepseek"}
+        creds = _resolve_delegation_credentials(cfg, parent, override_model="inherit")
+        self.assertEqual(creds["model"], "anthropic/claude-sonnet-4")
+        self.assertIsNone(creds["provider"])
+        self.assertIsNone(creds["base_url"])
+        self.assertIsNone(creds["api_key"])
+        self.assertIsNone(creds["api_mode"])
+
+    def test_provider_inherit_keeps_explicit_model(self):
+        """provider='inherit' uses the parent endpoint but honours an explicit model."""
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "deepseek"}
+        creds = _resolve_delegation_credentials(
+            cfg,
+            parent,
+            override_provider="parent",
+            override_model="subq-savant-latest",
+        )
+        self.assertEqual(creds["model"], "subq-savant-latest")
+        self.assertIsNone(creds["provider"])
+        self.assertIsNone(creds["base_url"])
+
+    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
+    def test_inherit_model_with_explicit_provider(self, mock_resolve):
+        """model='self' + explicit provider resolves the parent model on it."""
+        mock_resolve.return_value = {
+            "provider": "custom",
+            "model": "anthropic/claude-sonnet-4",
+            "base_url": "https://api.subq.ai/v1",
+            "api_key": "subq-key",
+            "api_mode": "chat_completions",
+        }
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "deepseek"}
+        creds = _resolve_delegation_credentials(
+            cfg,
+            parent,
+            override_provider="custom:subq",
+            override_model="self",
+        )
+        self.assertEqual(creds["model"], "anthropic/claude-sonnet-4")
+        mock_resolve.assert_called_once_with(
+            requested="custom:subq", target_model="anthropic/claude-sonnet-4"
+        )
+
+    def test_inherit_sentinel_is_case_insensitive(self):
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "deepseek"}
+        creds = _resolve_delegation_credentials(cfg, parent, override_model="Inherit")
+        self.assertEqual(creds["model"], "anthropic/claude-sonnet-4")
+        self.assertIsNone(creds["provider"])
+
+
 class TestDelegationProviderIntegration(unittest.TestCase):
 
     """Integration tests: delegation config → _run_single_child → AIAgent construction."""
