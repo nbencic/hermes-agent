@@ -40,6 +40,19 @@ describe('model visibility', () => {
     expect(visible.has(modelVisibilityKey('local-ollama', 'llama3.2:latest'))).toBe(false)
   })
 
+  it('falls back to defaults when every stored choice for a provider is stale', () => {
+    // The provider's catalog changed (models retired/renamed): keeping the
+    // old allowlist would hide everything it now serves.
+    const stored = new Set([modelVisibilityKey('gemini', 'gemini-3.5-flash')])
+
+    const visible = effectiveVisibleKeys(stored, [
+      provider('gemini', ['gemini-4-hydrogen', 'gemini-3.8-flash'])
+    ])
+
+    expect(visible.has(modelVisibilityKey('gemini', 'gemini-4-hydrogen'))).toBe(true)
+    expect(visible.has(modelVisibilityKey('gemini', 'gemini-3.8-flash'))).toBe(true)
+  })
+
   it('preserves hidden-provider sentinel without re-adding defaults', () => {
     // User explicitly hid all models for "nous" — sentinel marks this choice.
     const stored = new Set([emptyProviderSentinelKey('nous')])

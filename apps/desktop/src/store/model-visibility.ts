@@ -91,6 +91,12 @@ export function setVisibleModels(keys: Set<string>): void {
   persistString(STORAGE_KEY, JSON.stringify([...keys]))
 }
 
+/** Drop the customization and go back to the curated default set. */
+export function clearVisibleModels(): void {
+  $visibleModels.set(null)
+  persistString(STORAGE_KEY, null)
+}
+
 export function setModelVisibilityOpen(open: boolean): void {
   $modelVisibilityOpen.set(open)
 }
@@ -129,8 +135,14 @@ export function effectiveVisibleKeys(
 
   for (const provider of providers) {
     const providerPrefix = `${provider.slug}::`
+    const currentKeys = new Set(
+      (provider.models ?? []).map(model => modelVisibilityKey(provider.slug, model))
+    )
+    // Only count stored keys that still name a served model. A provider whose
+    // catalog changed underneath the customization (renamed/retired models)
+    // would otherwise hide everything it now offers.
     const hasStoredProvider = [...stored].some(
-      key => key.startsWith(providerPrefix) && !isProviderSentinel(key)
+      key => key.startsWith(providerPrefix) && !isProviderSentinel(key) && currentKeys.has(key)
     )
     const hasSentinel = stored.has(emptyProviderSentinelKey(provider.slug))
 
