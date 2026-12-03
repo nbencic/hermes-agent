@@ -1,4 +1,4 @@
-"""Tests for GitHub Copilot entries shown in the /model picker."""
+"""GitHub Copilot is hidden from the /model picker (see _HIDDEN_PICKER_PROVIDERS)."""
 
 import os
 from unittest.mock import patch
@@ -7,7 +7,7 @@ from hermes_cli.model_switch import list_authenticated_providers
 
 
 @patch.dict(os.environ, {"GH_TOKEN": "test-key"}, clear=False)
-def test_copilot_picker_uses_live_catalog_when_available():
+def test_copilot_hidden_from_picker_even_when_authenticated():
     live_models = ["gpt-5.4", "claude-sonnet-4.6", "gemini-3.1-pro-preview"]
 
     with patch("agent.models_dev.fetch_models_dev", return_value={}), \
@@ -15,8 +15,6 @@ def test_copilot_picker_uses_live_catalog_when_available():
          patch("hermes_cli.models._fetch_github_models", return_value=live_models):
         providers = list_authenticated_providers(current_provider="openrouter", max_models=50)
 
-    copilot = next((p for p in providers if p["slug"] == "copilot"), None)
-
-    assert copilot is not None
-    assert copilot["models"] == live_models
-    assert copilot["total_models"] == len(live_models)
+    slugs = {p["slug"] for p in providers}
+    assert "copilot" not in slugs
+    assert "copilot-acp" not in slugs
