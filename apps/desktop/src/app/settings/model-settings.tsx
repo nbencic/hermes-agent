@@ -18,6 +18,7 @@ import { cn } from '@/lib/utils'
 import { startManualLocalEndpoint, startManualProviderOAuth } from '@/store/onboarding'
 
 import { CONTROL_TEXT } from './constants'
+import { modelFitsProvider, pickModelForProvider } from './model-selection'
 import { ListRow, LoadingState, Pill, SectionHeading } from './primitives'
 
 // A provider row is "ready" to pick a model from when it reports models. The
@@ -143,6 +144,18 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   )
 
   const selectedProviderModels = selectedProviderRow?.models ?? []
+
+  // Never keep a model the newly-picked provider does not serve: a
+  // provider-only switch used to pair e.g. LM Studio with a Gemini model and
+  // persist that broken runtime into the session row. The aux draft already
+  // resets its model on provider change; the main slot must do the same.
+  const changeProvider = (slug: string) => {
+    setSelectedProvider(slug)
+    const models = providers.find(provider => provider.slug === slug)?.models ?? []
+    setSelectedModel(prev => pickModelForProvider(models, prev))
+  }
+
+  const modelAllowed = modelFitsProvider(selectedProviderModels, selectedModel)
 
   // An unconfigured provider was picked: no credentials yet, so there are no
   // models to choose. `api_key` providers can be activated inline (paste key);
@@ -359,7 +372,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
           {m.appliesDesc}
         </p>
         <div className="flex flex-wrap items-center gap-2">
-          <Select onValueChange={setSelectedProvider} value={selectedProvider}>
+          <Select onValueChange={changeProvider} value={selectedProvider}>
             <SelectTrigger className={cn('min-w-40', CONTROL_TEXT)}>
               <SelectValue placeholder={m.provider} />
             </SelectTrigger>
@@ -416,7 +429,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                 </SelectContent>
               </Select>
               <Button
-                disabled={!selectedProvider || !selectedModel || applying}
+                disabled={!selectedProvider || !selectedModel || applying || !modelAllowed}
                 onClick={() => void applyMainModel()}
                 size="sm"
               >
