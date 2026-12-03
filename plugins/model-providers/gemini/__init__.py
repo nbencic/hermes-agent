@@ -48,6 +48,19 @@ class GeminiProfile(ProviderProfile):
             body["thinking_config"] = raw_thinking_config
         return body
 
+    def get_max_tokens(self, model: str | None) -> int | None:
+        """Per-model output cap.
+
+        Gemini 4's catalog limit (65536) is conservative: the API accepts
+        larger ``maxOutputTokens`` values, and reasoning is billed from the
+        same budget, so tool-call turns need the extra headroom to avoid
+        ``finish_reason=length`` with truncated arguments. Only the AI Studio
+        profile raises it; Code Assist keeps its default.
+        """
+        if self.name == "gemini" and str(model or "").lower().startswith("gemini-4"):
+            return 131072
+        return super().get_max_tokens(model)
+
 
 gemini = GeminiProfile(
     name="gemini",
