@@ -678,9 +678,29 @@ def translate_stream_event(event: Dict[str, Any], model: str, tool_call_indices:
             )
             slot = tool_call_indices.get(call_key)
             if slot is None:
+                # Gemini can re-send the same functionCall part under a new
+                # call_key: thoughtSignature arrives on the final part, so the
+                # signature-less early event and the signed final event key
+                # differently. Reuse the slot when it is the SAME part
+                # (part_index) whose arguments continue it, otherwise the full
+                # JSON is emitted twice and concatenates into invalid args.
+                # Distinct parts with identical calls must stay distinct.
+                for existing in tool_call_indices.values():
+                    prev = str(existing.get("last_arguments") or "")
+                    if (
+                        existing.get("name") == name
+                        and existing.get("part_index") == part_index
+                        and prev
+                        and (args_str == prev or args_str.startswith(prev))
+                    ):
+                        slot = existing
+                        break
+            if slot is None:
                 slot = {
                     "index": len(tool_call_indices),
                     "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "name": name,
+                    "part_index": part_index,
                     "last_arguments": "",
                 }
                 tool_call_indices[call_key] = slot
