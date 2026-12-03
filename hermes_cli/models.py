@@ -236,10 +236,19 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "gemini-2.5-pro",
     ],
     "gemini": [
-        "gemini-3.1-pro-preview",
-        "gemini-3-pro-preview",
+        # Verified against the live AI Studio /v1beta/models catalog
+        # (GOOGLE_API_KEY) on 2026-12-03. Text chat models only; image,
+        # TTS, live and embedding variants are excluded. models.dev entries
+        # are merged on top at picker time, so this is the offline fallback.
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
         "gemini-3.5-flash",
-        "gemini-3.1-flash-lite-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview",
+        "gemini-3.1-flash-lite",
+        "gemini-pro-latest",
+        "gemini-flash-latest",
     ],
     "google-gemini-cli": [
         "gemini-3.1-pro-preview",
@@ -1847,6 +1856,39 @@ def detect_static_provider_for_model(
             return (pid, name)
 
     return None
+
+
+def static_catalog_owner_if_foreign(model_name: str, provider: str) -> Optional[str]:
+    """Return the one provider whose static catalog lists ``model_name`` when
+    the catalogs show the model does NOT belong to ``provider``.
+
+    Deliberately conservative — ``None`` means "no proof", not "it belongs":
+
+    * ``provider`` empty / ``auto`` / custom endpoint / aggregator → ``None``
+      (those can legitimately serve any vendor's model names).
+    * model listed in ``provider``'s own catalog → ``None``.
+    * model listed by zero or by several other providers → ``None``.
+
+    Used when a stored session names a model but not its provider, so the
+    session is not silently paired with an unrelated default provider.
+    """
+    name_lower = (model_name or "").strip().lower()
+    raw = (provider or "").strip().lower()
+    if not name_lower or not raw or raw == "auto" or raw.startswith("custom"):
+        return None
+    keys = _provider_keys(provider)
+    if keys & _AGGREGATOR_PROVIDERS:
+        return None
+    if _model_in_provider_catalog(name_lower, keys):
+        return None
+    owners = [
+        pid
+        for pid, models in _PROVIDER_MODELS.items()
+        if pid not in keys
+        and pid not in _AGGREGATOR_PROVIDERS
+        and any(name_lower == m.lower() for m in models)
+    ]
+    return owners[0] if len(owners) == 1 else None
 
 
 def detect_provider_for_model(
