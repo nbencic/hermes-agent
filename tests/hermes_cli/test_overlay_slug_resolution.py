@@ -14,32 +14,17 @@ from unittest.mock import patch
 from hermes_cli.model_switch import list_authenticated_providers
 
 
-# -- Copilot slug resolution (env var path) ----------------------------------
+# -- Copilot is hidden from the picker --------------------------------------
 
 @patch.dict(os.environ, {"COPILOT_GITHUB_TOKEN": "fake-ghu"}, clear=False)
-def test_copilot_uses_hermes_slug():
-    """github-copilot overlay should resolve to slug='copilot' with curated models."""
+def test_copilot_hidden_from_picker():
+    """Copilot stays out of the picker even when credentials are present."""
     providers = list_authenticated_providers(current_provider="copilot")
 
-    copilot = next((p for p in providers if p["slug"] == "copilot"), None)
-    assert copilot is not None, "copilot should appear when COPILOT_GITHUB_TOKEN is set"
-    assert copilot["total_models"] > 0, "copilot should have curated models"
-    assert copilot["is_current"] is True
-
-    # Must NOT appear under the models.dev key
-    gh_copilot = next((p for p in providers if p["slug"] == "github-copilot"), None)
-    assert gh_copilot is None, "github-copilot slug should not appear (resolved to copilot)"
-
-
-@patch.dict(os.environ, {"COPILOT_GITHUB_TOKEN": "fake-ghu"}, clear=False)
-def test_copilot_no_duplicate_entries():
-    """Copilot must appear only once — not as both 'copilot' (section 1) and 'github-copilot' (section 2)."""
-    providers = list_authenticated_providers(current_provider="copilot")
-
-    copilot_slugs = [p["slug"] for p in providers if "copilot" in p["slug"]]
-    # Should have at most one copilot entry (may also have copilot-acp if creds exist)
-    copilot_main = [s for s in copilot_slugs if s == "copilot"]
-    assert len(copilot_main) == 1, f"Expected exactly one 'copilot' entry, got {copilot_main}"
+    slugs = {p["slug"] for p in providers}
+    assert "copilot" not in slugs
+    assert "copilot-acp" not in slugs
+    assert "github-copilot" not in slugs, "models.dev slug must not leak in either"
 
 
 # -- kimi-for-coding alias in auth.py ----------------------------------------

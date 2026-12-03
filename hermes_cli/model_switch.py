@@ -1239,7 +1239,7 @@ def list_authenticated_providers(
     from hermes_cli.models import (
         OPENROUTER_MODELS, _PROVIDER_MODELS,
         _MODELS_DEV_PREFERRED, _merge_with_models_dev, cached_provider_model_ids,
-        get_curated_nous_model_ids,
+        get_curated_nous_model_ids, _HIDDEN_PICKER_PROVIDERS,
     )
 
     results: List[dict] = []
@@ -2022,6 +2022,11 @@ def list_authenticated_providers(
 
     # Sort: current provider first, then by model count descending
     results.sort(key=lambda r: (not r["is_current"], -r["total_models"]))
+
+    # Providers hidden from every picker (see _HIDDEN_PICKER_PROVIDERS).
+    results = [
+        r for r in results if str(r.get("slug") or "").lower() not in _HIDDEN_PICKER_PROVIDERS
+    ]
 
     return results
 
