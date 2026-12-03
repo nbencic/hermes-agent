@@ -138,6 +138,15 @@ class WSTransport:
                 "ws write slow (loop stalled >%ss) peer=%s — frame left in flight",
                 _WS_WRITE_TIMEOUT_S, self._peer,
             )
+            # Record WHICH coroutine holds the loop (rate-limited, never raises)
+            # so a long stall is diagnosable from agent.log after the fact.
+            try:
+                from tui_gateway import loop_watchdog
+                loop_watchdog.report_stall(
+                    self._loop, stalled_for_s=_WS_WRITE_TIMEOUT_S,
+                )
+            except Exception:
+                pass
             return not self._closed
         except Exception as exc:
             self._closed = True

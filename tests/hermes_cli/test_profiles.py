@@ -884,6 +884,36 @@ class TestFindAliasForProfile:
         (wrapper_dir / "pip").write_text("#!/bin/sh\nexec python -m pip \"$@\"\n")
         assert find_alias_for_profile("steve") is None
 
+    def test_skips_large_binaries_without_reading_them(self, profile_env, monkeypatch):
+        # ~/.local/bin holds extension-less binaries of tens of MB (uv, docker,
+        # terraform). Reading them stalled the dashboard loop for 6-8 s per
+        # list_profiles() call (2026-12-02). Anything above _WRAPPER_MAX_BYTES
+        # must be skipped by size alone — never opened.
+        monkeypatch.setattr("sys.platform", "darwin")
+        from pathlib import Path
+        from hermes_cli import profiles as profiles_mod
+        from hermes_cli.profiles import (
+            _WRAPPER_MAX_BYTES, _get_wrapper_dir, create_wrapper_script,
+            find_alias_for_profile,
+        )
+        wrapper_dir = _get_wrapper_dir()
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        big = wrapper_dir / "terraform"
+        big.write_bytes(b"\x00hermes -p steve\x00" + b"\xff" * (_WRAPPER_MAX_BYTES + 1))
+        create_wrapper_script("steve")
+
+        opened: list[str] = []
+        real_read_text = Path.read_text
+
+        def spy(self, *a, **k):
+            opened.append(self.name)
+            return real_read_text(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", spy)
+        assert find_alias_for_profile("steve") == "steve"
+        assert "terraform" not in opened
+        assert "steve" in opened
+
     def test_custom_alias_on_windows(self, profile_env, monkeypatch):
         monkeypatch.setattr("sys.platform", "win32")
         from hermes_cli.profiles import create_wrapper_script, find_alias_for_profile

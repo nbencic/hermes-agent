@@ -486,6 +486,11 @@ def _migrate_profile_config_if_outdated(profile_dir: Path) -> None:
         pass
 
 
+# Upper bound for a file in the wrapper dir to be considered one of our alias
+# wrappers (see find_alias_for_profile). Real wrappers are < 200 bytes.
+_WRAPPER_MAX_BYTES = 64 * 1024
+
+
 def find_alias_for_profile(profile_name: str) -> Optional[str]:
     """Return the alias name of the wrapper that activates *profile_name*, or None.
 
@@ -515,6 +520,16 @@ def find_alias_for_profile(profile_name: str) -> Optional[str]:
         if is_windows and entry.suffix != ".bat":
             continue
         if not is_windows and entry.suffix:
+            continue
+        # ~/.local/bin also holds extension-less *binaries* (uv, docker,
+        # terraform … tens of MB each). Reading and UTF-8-decoding them took
+        # 6-8 s per list_profiles() call and stalled the dashboard event loop
+        # for over an hour on 2026-12-02. Our wrappers are a few hundred
+        # bytes, so skip anything that cannot be one of them.
+        try:
+            if entry.stat().st_size > _WRAPPER_MAX_BYTES:
+                continue
+        except OSError:
             continue
         try:
             content = entry.read_text()

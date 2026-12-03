@@ -2796,7 +2796,9 @@ async def get_profiles_sessions(
         targets.append((name, home))
     else:
         try:
-            infos = profiles_mod.list_profiles()
+            # list_profiles() does disk I/O per profile (config parse, alias
+            # scan, skills walk) — keep it off the event loop.
+            infos = await asyncio.to_thread(profiles_mod.list_profiles)
             targets = [(info.name, info.path) for info in infos]
         except Exception:
             _log.exception("GET /api/profiles/sessions: list_profiles failed")
@@ -7000,7 +7002,7 @@ async def list_cron_jobs(profile: str = "all"):
         return _call_cron_for_profile(requested, "list_jobs", True)
 
     jobs: List[Dict[str, Any]] = []
-    for item in _cron_profile_dicts():
+    for item in await asyncio.to_thread(_cron_profile_dicts):
         name = str(item.get("name") or "")
         if not name:
             continue
@@ -8312,6 +8314,12 @@ async def list_checkpoints():
     # actual prune is a spawned action so confirmation/pruning logic stays
     # in one place (the CLI).
     cp_dir = get_hermes_home() / "checkpoints"
+    # The recursive walk is synchronous disk I/O — run it off the event loop
+    # so a large checkpoint store cannot stall the dashboard.
+    return await asyncio.to_thread(_scan_checkpoints, cp_dir)
+
+
+def _scan_checkpoints(cp_dir: Path) -> Dict[str, Any]:
     sessions = []
     total_bytes = 0
     if cp_dir.is_dir():
@@ -9037,7 +9045,8 @@ def _disable_unselected_skills(profile_dir: Path, keep: List[str]) -> int:
 async def list_profiles_endpoint():
     from hermes_cli import profiles as profiles_mod
     try:
-        return {"profiles": [_profile_to_dict(p) for p in profiles_mod.list_profiles()]}
+        infos = await asyncio.to_thread(profiles_mod.list_profiles)
+        return {"profiles": [_profile_to_dict(p) for p in infos]}
     except Exception:
         _log.exception("GET /api/profiles failed; falling back to profile directory scan")
         return {"profiles": _fallback_profile_dicts(profiles_mod)}
@@ -9119,7 +9128,10 @@ async def create_profile_endpoint(body: ProfileCreate):
     skills_disabled = 0
     if body.keep_skills:
         try:
-            skills_disabled = _disable_unselected_skills(path, body.keep_skills)
+            # rglob over the profile's skills tree — keep it off the loop.
+            skills_disabled = await asyncio.to_thread(
+                _disable_unselected_skills, path, body.keep_skills
+            )
         except Exception:
             _log.exception("Applying skill selection for new profile %s failed", body.name)
 
@@ -12108,6 +12120,14 @@ def start_server(
 
             actual_port = _read_bound_port(server, fallback=port)
             app.state.bound_port = actual_port
+
+            # Self-diagnosing loop stalls: dump the loop thread's stack to
+            # agent.log when the loop stops running for >10s (rate-limited).
+            try:
+                from tui_gateway.loop_watchdog import start_loop_watchdog
+                start_loop_watchdog()
+            except Exception:
+                _log.debug("loop watchdog unavailable", exc_info=True)
 
             print(f"HERMES_DASHBOARD_READY port={actual_port}", flush=True)
             print(f"  Hermes Web UI → http://{host}:{actual_port}")
