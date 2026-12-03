@@ -520,12 +520,16 @@ def compress_context(
             # transaction. Only after it commits does the agent switch ids, so
             # a failed rotation leaves the parent open and the agent writing to
             # it — never a row-less id with a severed lineage.
+            from agent.agent_runtime_helpers import session_row_model_config
+
             agent._session_db.rotate_session_for_compression(
                 old_session_id,
                 new_session_id,
                 source=agent.platform or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
                 model=agent.model,
-                model_config=agent._session_init_model_config,
+                # The continuation inherits the live runtime: record its
+                # provider now, not only after its first successful API call.
+                model_config=session_row_model_config(agent),
                 system_prompt=new_system_prompt,
             )
             rotated = True

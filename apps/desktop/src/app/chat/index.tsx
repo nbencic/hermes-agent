@@ -413,7 +413,14 @@ export function ChatView({
         className="relative min-h-0 max-w-full flex-1 overflow-hidden bg-(--ui-chat-surface-background) contain-[layout_paint]"
         {...dropHandlers}
       >
+        {/* Keyed per session so a switch (or a compression that rotates the
+            stored id) remounts the assistant-ui runtime and its index-keyed
+            subscribers instead of swapping a different message list under
+            them. Stale subscribers otherwise read the other session's message
+            at their index (cross-session bleed) or throw tapClientLookup
+            out-of-bounds (blank groups). See message-render-boundary.tsx. */}
         <ChatRuntimeBoundary
+          key={threadKey}
           busy={busy}
           onCancel={onCancel}
           onEdit={onEdit}

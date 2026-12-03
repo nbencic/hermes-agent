@@ -946,6 +946,11 @@ def _start_agent_build(sid: str, session: dict) -> None:
                 kw = {"session_db": session_db}
                 if resume_sid := current.get("resume_session_id"):
                     kw["session_id"] = resume_sid
+                # A model picked for this chat before its agent existed is
+                # pinned on the session; building from global config here
+                # silently ran the chat on the default model instead.
+                if pinned := current.get("model_override"):
+                    kw["model_override"] = pinned
                 agent = _make_agent(sid, key, **kw)
             finally:
                 _clear_session_context(tokens)
@@ -1175,11 +1180,18 @@ def _ensure_session_db_row(session: dict) -> None:
     if db is None:
         return
     try:
+        # The row must describe THIS session's runtime. It used to be stamped
+        # with the global default model, and because this INSERT wins over the
+        # agent's own lazy create, a session pinned to another model kept the
+        # default's name in its row and resumed on the wrong model.
+        row_model, row_config = _session_row_runtime(session)
+        row_kwargs = {"model_config": row_config} if row_config else {}
         db.create_session(
             key,
             source="tui",
-            model=_resolve_model(),
+            model=row_model,
             cwd=_session_cwd(session) if session.get("explicit_cwd") else None,
+            **row_kwargs,
         )
     except Exception:
         logger.debug("failed to persist desktop session row", exc_info=True)
@@ -1487,7 +1499,124 @@ def _resolve_startup_runtime() -> tuple[str, str | None]:
 _BARE_BILLING_PROVIDERS = {"auto", "openrouter", "custom"}
 
 
-def _stored_session_runtime_overrides(row: dict | None) -> dict:
+_RUNTIME_LINEAGE_MAX_HOPS = 25
+
+
+def _parse_stored_model_config(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            logger.debug("failed to parse stored session model_config", exc_info=True)
+    return {}
+
+
+def _routable_stored_provider(row: dict, model_config: dict) -> str:
+    """Provider recorded for a stored row: explicit one first, else a routable
+    billing bucket. Empty when the row does not say."""
+    explicit = str(model_config.get("provider") or "").strip()
+    if explicit:
+        return explicit
+    billing = str(
+        model_config.get("billing_provider") or row.get("billing_provider") or ""
+    ).strip()
+    return "" if billing.lower() in _BARE_BILLING_PROVIDERS else billing
+
+
+def _infer_stored_session_runtime(row: dict, model: str, db=None) -> dict:
+    """Recover the provider for a stored row that names a model but no provider.
+
+    Pairing such a model with the configured default provider is how a
+    DeepSeek conversation ended up on Z.AI after a restart (2026-12-01): the
+    row was a compression continuation whose first API call never completed,
+    so nothing had recorded its provider, and resume sent ``deepseek-v4-pro``
+    to the default provider. Sources, most trustworthy first:
+
+    1. Lineage — the nearest ancestor that ran the same model knows which
+       provider served it (continuations and branches inherit the runtime).
+    2. Static catalogs — only when the row carries no provider hint at all,
+       the catalogs prove the model belongs to exactly one provider other
+       than the configured default, and that provider has credentials.
+
+    Returns ``{}`` when neither applies; the caller then keeps the historical
+    behaviour (stored model on the default provider).
+    """
+    session_id = str(row.get("id") or "")
+    try:
+        parent_id = str(row.get("parent_session_id") or "").strip()
+        seen = {session_id}
+        hops = 0
+        while (
+            db is not None
+            and parent_id
+            and parent_id not in seen
+            and hops < _RUNTIME_LINEAGE_MAX_HOPS
+        ):
+            seen.add(parent_id)
+            hops += 1
+            parent = db.get_session(parent_id) or {}
+            if not parent:
+                break
+            parent_config = _parse_stored_model_config(parent.get("model_config"))
+            parent_model = str(
+                parent.get("model") or parent_config.get("model") or ""
+            ).strip()
+            if parent_model != model:
+                # The model changed across this hop; older ancestors describe
+                # a different runtime.
+                break
+            provider = _routable_stored_provider(parent, parent_config)
+            if provider:
+                inferred = {"provider": provider}
+                if str(parent_config.get("provider") or "").strip():
+                    # Explicit identity: its endpoint metadata belongs to it.
+                    for field in ("base_url", "api_mode"):
+                        value = str(parent_config.get(field) or "").strip()
+                        if value:
+                            inferred[field] = value
+                logger.info(
+                    "session %s: stored model %s had no provider; restored %s "
+                    "from ancestor %s",
+                    session_id, model, provider, parent_id,
+                )
+                return inferred
+            parent_id = str(parent.get("parent_session_id") or "").strip()
+    except Exception:
+        logger.debug("stored session lineage lookup failed", exc_info=True)
+
+    model_config = _parse_stored_model_config(row.get("model_config"))
+    if str(
+        model_config.get("billing_provider") or row.get("billing_provider") or ""
+    ).strip():
+        # A bare bucket ("custom"/"openrouter"/"auto") still says where the
+        # session ran; a catalog guess could route it somewhere else entirely.
+        return {}
+    try:
+        from hermes_cli.models import static_catalog_owner_if_foreign
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        default_provider = _config_model_target()[1]
+        owner = static_catalog_owner_if_foreign(model, default_provider)
+        if owner:
+            runtime = resolve_runtime_provider(requested=owner, target_model=model)
+            api_key = runtime.get("api_key")
+            if api_key or callable(api_key):
+                logger.info(
+                    "session %s: stored model %s had no provider and is not "
+                    "served by the default provider %s; using %s",
+                    session_id, model, default_provider, owner,
+                )
+                return {"provider": owner}
+    except Exception:
+        logger.debug("stored session catalog provider lookup failed", exc_info=True)
+    return {}
+
+
+def _stored_session_runtime_overrides(row: dict | None, db=None) -> dict:
     """Return runtime fields persisted with a stored session.
 
     ``session.resume`` is a session-scoped operation: reopening an older chat
@@ -1529,6 +1658,15 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     api_mode = str(model_config.get("api_mode") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     service_tier = str(model_config.get("service_tier") or "").strip()
+
+    if model and not provider and not base_url:
+        # A model with no provider would be paired with the global default
+        # provider — another chat's choice. Recover the session's own first.
+        inferred = _infer_stored_session_runtime(row, model, db)
+        if inferred.get("provider"):
+            provider = inferred["provider"]
+            base_url = inferred.get("base_url") or ""
+            api_mode = inferred.get("api_mode") or api_mode
 
     if model:
         # Use the same dict-shaped override that live /model switches use so a
@@ -1604,6 +1742,47 @@ def _runtime_model_config(agent, existing: dict | None = None) -> dict:
     return config
 
 
+def _session_row_runtime(session: dict) -> tuple[str, dict | None]:
+    """``(model, model_config)`` to stamp on a session row the gateway creates.
+
+    Most specific source first: the live agent, then a model pinned on the
+    session before its agent was built, then the configured default pair.
+    """
+    agent = session.get("agent")
+    agent_model = getattr(agent, "model", None) if agent is not None else None
+    if isinstance(agent_model, str) and agent_model.strip():
+        config = _runtime_model_config(agent)
+        return agent_model.strip(), (config if config.get("provider") else None)
+    override = session.get("model_override")
+    if isinstance(override, dict) and str(override.get("model") or "").strip():
+        config = {"model": str(override["model"]).strip()}
+        for field in ("provider", "base_url", "api_mode"):
+            value = override.get(field)
+            if isinstance(value, str) and value.strip():
+                config[field] = value.strip()
+        return config["model"], (config if config.get("provider") else None)
+    model = _resolve_model()
+    config_model, config_provider = _config_model_target()
+    if config_provider and config_model == model:
+        return model, {"model": model, "provider": config_provider}
+    return model, None
+
+
+def _reconcile_session_runtime_row(session: dict | None) -> None:
+    """Make the session's DB row match its live runtime after a turn.
+
+    Covers every path that changed the runtime without reaching the row: a
+    model picked before the row existed, a row stamped by older code with the
+    global default, a compression continuation. Skipped while a fallback
+    model is active — that swap is temporary and must not become the
+    session's stored identity.
+    """
+    agent = (session or {}).get("agent")
+    if agent is None or getattr(agent, "_fallback_activated", False) is True:
+        return
+    _persist_live_session_runtime(session)
+
+
 def _persist_live_session_runtime(session: dict | None) -> None:
     """Persist active session runtime so future resumes restore the same footer."""
     if not session:
@@ -1629,6 +1808,8 @@ def _persist_live_session_runtime(session: dict | None) -> None:
                 existing_config = parsed
         model_config = _runtime_model_config(agent, existing_config)
         model = str(getattr(agent, "model", "") or "").strip()
+        if row and model_config == existing_config and model == str(row.get("model") or ""):
+            return  # already in sync — no write
         if hasattr(db, "update_session_meta"):
             db.update_session_meta(session_key, json.dumps(model_config), model or None)
         elif model and hasattr(db, "update_session_model"):
@@ -4349,7 +4530,7 @@ def _(rid, params: dict) -> dict:
             # resolve to the profile too. Runtime identity is restored from the
             # stored session row so switching chats does not inherit whatever
             # global model another chat last selected.
-            stored_runtime_overrides = _stored_session_runtime_overrides(found)
+            stored_runtime_overrides = _stored_session_runtime_overrides(found, db=db)
             agent = _make_agent(
                 sid,
                 target,
@@ -5319,10 +5500,16 @@ def _(rid, params: dict) -> dict:
                 if hasattr(db, "get_next_title_in_lineage")
                 else f"{current} (branch)"
             )
+        # A branch continues its parent's conversation, so it runs on the
+        # parent's pinned model/provider — not on the global default, which
+        # is whatever some other chat last made it.
+        parent_pin = session.get("model_override")
+        if not (isinstance(parent_pin, dict) and parent_pin.get("model")):
+            parent_pin = None
         db.create_session(
             new_key,
             source="tui",
-            model=_resolve_model(),
+            model=str(parent_pin["model"]) if parent_pin else _resolve_model(),
             # Stable _branched_from marker so list_sessions_rich() keeps the
             # branch visible in /resume and /sessions. The TUI branch leaves
             # the parent live (no end_reason='branched'), so the legacy
@@ -5346,7 +5533,8 @@ def _(rid, params: dict) -> dict:
     try:
         tokens = _set_session_context(new_key)
         try:
-            agent = _make_agent(new_sid, new_key, session_id=new_key)
+            branch_kwargs = {"model_override": dict(parent_pin)} if parent_pin else {}
+            agent = _make_agent(new_sid, new_key, session_id=new_key, **branch_kwargs)
         finally:
             _clear_session_context(tokens)
         _init_session(
@@ -5354,6 +5542,10 @@ def _(rid, params: dict) -> dict:
         )
         if new_sid in _sessions:
             _sessions[new_sid]["active_session_lease"] = lease
+            if parent_pin:
+                _sessions[new_sid]["model_override"] = dict(parent_pin)
+                # Record the inherited provider on the branch row right away.
+                _persist_live_session_runtime(_sessions[new_sid])
     except Exception as e:
         if lease is not None:
             lease.release()
@@ -6333,6 +6525,12 @@ def _run_prompt_submit(rid, sid: str, session: dict, text: Any) -> None:
                     reset_current_session_key(approval_token)
             except Exception:
                 pass
+            # Keep the stored row describing this session's own model and
+            # provider, whatever happened during the turn (see the helper).
+            try:
+                _reconcile_session_runtime_row(session)
+            except Exception:
+                logger.debug("session runtime reconcile failed", exc_info=True)
             if home_token is not None:
                 reset_hermes_home_override(home_token)
             _clear_session_context(session_tokens)

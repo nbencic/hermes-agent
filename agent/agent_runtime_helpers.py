@@ -53,6 +53,59 @@ AGENT_RUNTIME_POST_HOOK_TOOL_NAMES = frozenset(
 )
 
 
+def session_row_model_config(agent: Any) -> Optional[Dict[str, Any]]:
+    """``model_config`` for a session row this agent is about to create.
+
+    The init knobs (``_session_init_model_config``) plus the runtime identity
+    the row's ``model`` column belongs to: provider, base_url, api_mode.
+
+    A row that names a model without its provider gets paired with whatever
+    the *global default* provider is when the session is resumed later — which
+    is how a DeepSeek conversation ended up talking to Z.AI (and showing its
+    errors) after a restart.  Until now the provider only reached the row via
+    ``billing_provider`` on the first *successful* API call, so a first turn
+    that was interrupted or failed, or a compression continuation that had
+    not called the API yet, left the row without one.
+
+    Never includes credentials.  Never raises: on any doubt the plain init
+    config is returned, which is the previous behaviour.
+    """
+    base = getattr(agent, "_session_init_model_config", None)
+    try:
+        model = str(getattr(agent, "model", "") or "").strip()
+        provider = str(getattr(agent, "provider", "") or "").strip()
+        base_url = str(getattr(agent, "base_url", "") or "").strip()
+        api_mode = str(getattr(agent, "api_mode", "") or "").strip()
+        if not model or not provider:
+            return base
+        if provider == "custom":
+            # The resolved provider of every named custom endpoint is the
+            # bare class "custom", which is not a routable identity.  Record
+            # the ``custom:<name>`` entry when it can be recovered; otherwise
+            # record nothing rather than a base_url with no owner.
+            identity = None
+            if base_url:
+                try:
+                    from hermes_cli.runtime_provider import find_custom_provider_identity
+
+                    identity = find_custom_provider_identity(base_url)
+                except Exception:
+                    identity = None
+            if not identity:
+                return base
+            provider = identity
+        config: Dict[str, Any] = dict(base or {})
+        config["model"] = model
+        config["provider"] = provider
+        if base_url:
+            config["base_url"] = base_url
+        if api_mode:
+            config["api_mode"] = api_mode
+        return config
+    except Exception:
+        return base
+
+
 def agent_runtime_owns_post_tool_hook(agent: Any, function_name: str) -> bool:
     """Return True when an agent-level tool path emits its own post hook."""
     if function_name in AGENT_RUNTIME_POST_HOOK_TOOL_NAMES:
@@ -2606,6 +2659,7 @@ __all__ = [
     "try_recover_primary_transport",
     "drop_thinking_only_and_merge_users",
     "restore_primary_runtime",
+    "session_row_model_config",
     "extract_reasoning",
     "dump_api_request_debug",
     "anthropic_prompt_cache_policy",

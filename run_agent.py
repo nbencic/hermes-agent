@@ -512,11 +512,15 @@ class AIAgent:
             return
         source = self.platform or os.environ.get("HERMES_SESSION_SOURCE", "cli")
         try:
+            from agent.agent_runtime_helpers import session_row_model_config
+
             self._session_db.create_session(
                 session_id=self.session_id,
                 source=source,
                 model=self.model,
-                model_config=self._session_init_model_config,
+                # Init knobs + provider/base_url so a later resume restores
+                # this session's own runtime, not the global default's.
+                model_config=session_row_model_config(self),
                 system_prompt=self._cached_system_prompt,
                 user_id=None,
                 parent_session_id=self._parent_session_id,
