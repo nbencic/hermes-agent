@@ -71,6 +71,17 @@ def _build_gemini_thinking_config(model: str, reasoning_config: dict | None) -> 
             thinking_config["thinkingLevel"] = (
                 "high" if effort in {"high", "xhigh"} else "low"
             )
+    elif normalized_model.startswith("gemini-4"):
+        # Gemini 4 accepts low/medium/high thinking levels and rejects
+        # MINIMAL. Without an explicit level it thinks dynamically and can
+        # consume the whole output budget before finishing a tool call
+        # (finish_reason=length with truncated arguments).
+        if effort in {"minimal", "low"}:
+            thinking_config["thinkingLevel"] = "low"
+        elif effort in {"high", "xhigh"}:
+            thinking_config["thinkingLevel"] = "high"
+        else:
+            thinking_config["thinkingLevel"] = "medium"
 
     return thinking_config
 
