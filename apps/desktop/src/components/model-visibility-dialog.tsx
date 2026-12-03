@@ -12,6 +12,7 @@ import { useI18n } from '@/i18n'
 import { displayModelName, modelDisplayParts } from '@/lib/model-status-label'
 import {
   $visibleModels,
+  clearVisibleModels,
   collapseModelFamilies,
   effectiveVisibleKeys,
   emptyProviderSentinelKey,
@@ -146,7 +147,7 @@ export function ModelVisibilityDialog({
           )}
         </div>
 
-        <div className="px-3 py-2">
+        <div className="flex items-center justify-between px-3 py-2">
           <Button
             className="-ml-2 text-(--ui-text-tertiary)"
             onClick={() => {
@@ -158,6 +159,15 @@ export function ModelVisibilityDialog({
             variant="text"
           >
             {copy.addProvider}
+          </Button>
+          <Button
+            className="-mr-2 text-(--ui-text-tertiary)"
+            onClick={() => clearVisibleModels()}
+            size="xs"
+            type="button"
+            variant="text"
+          >
+            {t.keybinds.reset}
           </Button>
         </div>
       </DialogContent>
