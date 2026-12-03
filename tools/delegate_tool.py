@@ -2673,6 +2673,14 @@ def _resolve_child_credential_pool(
     return None
 
 
+_INHERIT_SENTINELS = frozenset({"inherit", "parent", "self"})
+
+
+def _is_inherit_sentinel(value: Optional[str]) -> bool:
+    """True when *value* asks the child to inherit that dimension from the parent."""
+    return isinstance(value, str) and value.strip().lower() in _INHERIT_SENTINELS
+
+
 def _resolve_delegation_credentials(
     cfg: dict,
     parent_agent,
@@ -2684,6 +2692,13 @@ def _resolve_delegation_credentials(
     ``override_model`` / ``override_provider`` are per-spawn overrides from a
     ``delegate_task`` call. They win over ``delegation.model`` /
     ``delegation.provider`` in config, which stay the defaults.
+
+    Both accept the sentinel values ``inherit`` / ``parent`` / ``self``
+    (case-insensitive): the child resolves that dimension from the live
+    parent agent instead of the config pin. ``model="inherit"`` alone makes
+    the child match the parent entirely ("child of my own model"); combined
+    with an explicit provider, the parent's model is resolved on that
+    provider.
 
     If ``delegation.base_url`` is configured, subagents use that direct
     OpenAI-compatible endpoint. ``delegation.api_key`` overrides the key; when
@@ -2705,6 +2720,29 @@ def _resolve_delegation_credentials(
     """
     override_model = (override_model or "").strip() or None
     override_provider = (override_provider or "").strip() or None
+
+    inherit_model = _is_inherit_sentinel(override_model)
+    inherit_provider = _is_inherit_sentinel(override_provider)
+
+    if inherit_model or inherit_provider:
+        parent_model = getattr(parent_agent, "model", None) or None
+        explicit_model = None if inherit_model else override_model
+        explicit_provider = None if inherit_provider else override_provider
+        effective_model = explicit_model or parent_model
+        if not explicit_provider:
+            # Same endpoint, key and api_mode as the parent: None tells
+            # _build_child_agent to inherit them.
+            return {
+                "model": effective_model,
+                "provider": None,
+                "base_url": None,
+                "api_key": None,
+                "api_mode": None,
+            }
+        # Explicit provider with an inherited model: resolve that provider
+        # against the parent's model id.
+        override_model = effective_model
+        override_provider = explicit_provider
 
     configured_model = (
         override_model or str(cfg.get("model") or "").strip() or None
@@ -3064,7 +3102,8 @@ DELEGATE_TASK_SCHEMA = {
                     "Model ID override for this subagent (e.g. "
                     "'subq-savant-latest'). Beats delegation.model from config "
                     "for this spawn only. Default: the configured delegation "
-                    "model pin, else inherits your model."
+                    "model pin, else inherits your model. Pass 'inherit' (or "
+                    "'parent'/'self') to use YOUR model regardless of the pin."
                 ),
             },
             "provider": {
@@ -3073,7 +3112,8 @@ DELEGATE_TASK_SCHEMA = {
                     "Provider override for this subagent (e.g. 'subq', "
                     "'custom:subq', 'deepseek'). Beats delegation.provider from "
                     "config for this spawn only. When set, the child runs on "
-                    "that provider's endpoint and key."
+                    "that provider's endpoint and key. Pass 'inherit' (or "
+                    "'parent'/'self') to use YOUR endpoint and key."
                 ),
             },
             "tasks": {
@@ -3114,7 +3154,8 @@ DELEGATE_TASK_SCHEMA = {
                             "description": (
                                 "Model ID override for this task only (e.g. "
                                 "'subq-savant-latest'). Beats the top-level "
-                                "'model' and delegation.model from config."
+                                "'model' and delegation.model from config. "
+                                "Pass 'inherit' to use the parent's model."
                             ),
                         },
                         "provider": {
@@ -3122,7 +3163,8 @@ DELEGATE_TASK_SCHEMA = {
                             "description": (
                                 "Provider override for this task only (e.g. "
                                 "'subq', 'custom:subq'). Beats the top-level "
-                                "'provider' and delegation.provider from config."
+                                "'provider' and delegation.provider from config. "
+                                "Pass 'inherit' to use the parent's endpoint."
                             ),
                         },
                     },
