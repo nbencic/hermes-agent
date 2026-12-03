@@ -2069,19 +2069,24 @@ def delegate_task(
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
     background: Optional[bool] = None,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
     parent_agent=None,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks.
 
     Supports two modes:
-      - Single: provide goal (+ optional context, toolsets, role)
-      - Batch:  provide tasks array [{goal, context, toolsets, role}, ...]
+      - Single: provide goal (+ optional context, toolsets, role, model, provider)
+      - Batch:  provide tasks array [{goal, context, toolsets, role, model, provider}, ...]
 
     The 'role' parameter controls whether a child can further delegate:
     'leaf' (default) cannot; 'orchestrator' retains the delegation
     toolset and can spawn its own workers, bounded by
     delegation.max_spawn_depth.  Per-task role beats the top-level one.
+
+    'model' / 'provider' override the delegation.* config defaults for this
+    spawn only (per-task values beat top-level ones).
 
     Returns JSON with results array, one entry per task.
     """
@@ -2176,7 +2181,14 @@ def delegate_task(
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
         task_list = [
-            {"goal": goal, "context": context, "toolsets": toolsets, "role": top_role}
+            {
+                "goal": goal,
+                "context": context,
+                "toolsets": toolsets,
+                "role": top_role,
+                "model": model,
+                "provider": provider,
+            }
         ]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
@@ -2217,19 +2229,35 @@ def delegate_task(
             # Per-task role beats top-level; normalise again so unknown
             # per-task values warn and degrade to leaf uniformly.
             effective_role = _normalize_role(t.get("role") or top_role)
+            # Per-spawn model/provider override: per-task beats top-level,
+            # both beat delegation.* config (resolved inside the helper).
+            task_override_model = t.get("model") or model
+            task_override_provider = t.get("provider") or provider
+            if task_override_model or task_override_provider:
+                try:
+                    task_creds = _resolve_delegation_credentials(
+                        cfg,
+                        parent_agent,
+                        override_model=task_override_model,
+                        override_provider=task_override_provider,
+                    )
+                except ValueError as exc:
+                    return tool_error(f"Task {i}: {exc}")
+            else:
+                task_creds = creds
             child = _build_child_agent(
                 task_index=i,
                 goal=t["goal"],
                 context=t.get("context"),
                 toolsets=t.get("toolsets") or toolsets,
-                model=creds["model"],
+                model=task_creds["model"],
                 max_iterations=effective_max_iter,
                 task_count=n_tasks,
                 parent_agent=parent_agent,
-                override_provider=creds["provider"],
-                override_base_url=creds["base_url"],
-                override_api_key=creds["api_key"],
-                override_api_mode=creds["api_mode"],
+                override_provider=task_creds["provider"],
+                override_base_url=task_creds["base_url"],
+                override_api_key=task_creds["api_key"],
+                override_api_mode=task_creds["api_mode"],
                 override_acp_command=t.get("acp_command")
                 or acp_command
                 or creds.get("command"),
@@ -2304,7 +2332,7 @@ def delegate_task(
                 context=_t.get("context"),
                 toolsets=_t.get("toolsets") or toolsets,
                 role=_normalize_role(_t.get("role") or top_role),
-                model=creds["model"],
+                model=getattr(child, "model", None) or creds["model"],
                 session_key=_session_key,
                 runner=_async_runner,
                 interrupt_fn=_async_interrupt,
@@ -2645,8 +2673,17 @@ def _resolve_child_credential_pool(
     return None
 
 
-def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
+def _resolve_delegation_credentials(
+    cfg: dict,
+    parent_agent,
+    override_model: Optional[str] = None,
+    override_provider: Optional[str] = None,
+) -> dict:
     """Resolve credentials for subagent delegation.
+
+    ``override_model`` / ``override_provider`` are per-spawn overrides from a
+    ``delegate_task`` call. They win over ``delegation.model`` /
+    ``delegation.provider`` in config, which stay the defaults.
 
     If ``delegation.base_url`` is configured, subagents use that direct
     OpenAI-compatible endpoint. ``delegation.api_key`` overrides the key; when
@@ -2666,11 +2703,26 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
 
     Raises ValueError with a user-friendly message on credential failure.
     """
-    configured_model = str(cfg.get("model") or "").strip() or None
-    configured_provider = str(cfg.get("provider") or "").strip() or None
+    override_model = (override_model or "").strip() or None
+    override_provider = (override_provider or "").strip() or None
+
+    configured_model = (
+        override_model or str(cfg.get("model") or "").strip() or None
+    )
+    configured_provider = (
+        override_provider or str(cfg.get("provider") or "").strip() or None
+    )
     configured_base_url = str(cfg.get("base_url") or "").strip() or None
     configured_api_key = str(cfg.get("api_key") or "").strip() or None
     configured_api_mode = str(cfg.get("api_mode") or "").strip().lower() or None
+
+    if override_provider:
+        # A per-spawn provider override bypasses the config's direct-endpoint
+        # pin: the caller asked for a specific provider, so resolve it through
+        # the runtime instead of sending the child to delegation.base_url.
+        configured_base_url = None
+        configured_api_key = None
+        configured_api_mode = None
 
     if configured_base_url:
         # When delegation.api_key is not set, return None so _build_child_agent
@@ -3006,6 +3058,24 @@ DELEGATE_TASK_SCHEMA = {
                     "['terminal', 'file', 'web'] for full-stack tasks."
                 ),
             },
+            "model": {
+                "type": "string",
+                "description": (
+                    "Model ID override for this subagent (e.g. "
+                    "'subq-savant-latest'). Beats delegation.model from config "
+                    "for this spawn only. Default: the configured delegation "
+                    "model pin, else inherits your model."
+                ),
+            },
+            "provider": {
+                "type": "string",
+                "description": (
+                    "Provider override for this subagent (e.g. 'subq', "
+                    "'custom:subq', 'deepseek'). Beats delegation.provider from "
+                    "config for this spawn only. When set, the child runs on "
+                    "that provider's endpoint and key."
+                ),
+            },
             "tasks": {
                 "type": "array",
                 "items": {
@@ -3038,6 +3108,22 @@ DELEGATE_TASK_SCHEMA = {
                             "type": "string",
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
+                        },
+                        "model": {
+                            "type": "string",
+                            "description": (
+                                "Model ID override for this task only (e.g. "
+                                "'subq-savant-latest'). Beats the top-level "
+                                "'model' and delegation.model from config."
+                            ),
+                        },
+                        "provider": {
+                            "type": "string",
+                            "description": (
+                                "Provider override for this task only (e.g. "
+                                "'subq', 'custom:subq'). Beats the top-level "
+                                "'provider' and delegation.provider from config."
+                            ),
                         },
                     },
                     "required": ["goal"],

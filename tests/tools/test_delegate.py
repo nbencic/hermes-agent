@@ -1162,7 +1162,184 @@ class TestDelegationCredentialResolution(unittest.TestCase):
         self.assertIsNone(creds["provider"])
 
 
+class TestPerSpawnModelOverride(unittest.TestCase):
+    """Per-call model/provider overrides for delegate_task children."""
+
+    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
+    def test_override_provider_beats_config_pin(self, mock_resolve):
+        """A per-spawn provider override must win over delegation.* config."""
+        mock_resolve.return_value = {
+            "provider": "custom",
+            "model": "subq-savant-latest",
+            "base_url": "https://api.subq.ai/v1",
+            "api_key": "subq-key",
+            "api_mode": "chat_completions",
+        }
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "deepseek"}
+        creds = _resolve_delegation_credentials(
+            cfg,
+            parent,
+            override_provider="custom:subq",
+            override_model="subq-savant-latest",
+        )
+        self.assertEqual(creds["model"], "subq-savant-latest")
+        self.assertEqual(creds["base_url"], "https://api.subq.ai/v1")
+        self.assertEqual(creds["api_key"], "subq-key")
+        self.assertEqual(creds["api_mode"], "chat_completions")
+        mock_resolve.assert_called_once_with(
+            requested="custom:subq", target_model="subq-savant-latest"
+        )
+
+    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
+    def test_override_model_only_keeps_configured_provider(self, mock_resolve):
+        """Model-only override swaps the model but keeps the configured provider."""
+        mock_resolve.return_value = {
+            "provider": "openrouter",
+            "model": "deepseek-flash",
+            "base_url": "https://openrouter.ai/api/v1",
+            "api_key": "or-key",
+            "api_mode": "chat_completions",
+        }
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "openrouter"}
+        creds = _resolve_delegation_credentials(
+            cfg, parent, override_model="anthropic/claude-sonnet-4"
+        )
+        self.assertEqual(creds["model"], "anthropic/claude-sonnet-4")
+        self.assertEqual(creds["provider"], "openrouter")
+        mock_resolve.assert_called_once_with(
+            requested="openrouter", target_model="anthropic/claude-sonnet-4"
+        )
+
+    def test_no_override_preserves_existing_behavior(self):
+        """Without overrides the config pin is unchanged (regression guard)."""
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": ""}
+        creds = _resolve_delegation_credentials(cfg, parent)
+        self.assertEqual(creds["model"], "deepseek-flash")
+        self.assertIsNone(creds["provider"])
+
+    @patch("hermes_cli.runtime_provider.resolve_runtime_provider")
+    def test_override_provider_unknown_raises_valueerror(self, mock_resolve):
+        mock_resolve.side_effect = RuntimeError("Unknown provider 'nope'")
+        parent = _make_mock_parent(depth=0)
+        cfg = {"model": "deepseek-flash", "provider": "deepseek"}
+        with self.assertRaises(ValueError) as ctx:
+            _resolve_delegation_credentials(cfg, parent, override_provider="nope")
+        self.assertIn("nope", str(ctx.exception))
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_per_task_override_reaches_child_agent(self, mock_creds, mock_cfg):
+        """Per-task provider/model must reach the child AIAgent construction."""
+        mock_cfg.return_value = {
+            "max_iterations": 45,
+            "model": "deepseek-flash",
+            "provider": "deepseek",
+        }
+        mock_creds.side_effect = [
+            {
+                "model": "deepseek-flash",
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": "ds-key",
+                "api_mode": "chat_completions",
+            },
+            {
+                "model": "subq-savant-latest",
+                "provider": "custom:subq",
+                "base_url": "https://api.subq.ai/v1",
+                "api_key": "subq-key",
+                "api_mode": "chat_completions",
+            },
+        ]
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done",
+                "completed": True,
+                "api_calls": 1,
+            }
+            MockAgent.return_value = mock_child
+
+            delegate_task(
+                tasks=[
+                    {"goal": "default child"},
+                    {
+                        "goal": "subq child",
+                        "provider": "custom:subq",
+                        "model": "subq-savant-latest",
+                    },
+                ],
+                parent_agent=parent,
+            )
+
+        self.assertEqual(MockAgent.call_count, 2)
+        first_kwargs = MockAgent.call_args_list[0].kwargs
+        second_kwargs = MockAgent.call_args_list[1].kwargs
+        self.assertEqual(first_kwargs["model"], "deepseek-flash")
+        self.assertEqual(first_kwargs["provider"], "deepseek")
+        self.assertEqual(second_kwargs["model"], "subq-savant-latest")
+        self.assertEqual(second_kwargs["provider"], "custom:subq")
+        self.assertEqual(second_kwargs["base_url"], "https://api.subq.ai/v1")
+        # The per-task override is resolved with the task's own values.
+        self.assertEqual(
+            mock_creds.call_args.kwargs,
+            {"override_provider": "custom:subq", "override_model": "subq-savant-latest"},
+        )
+
+    @patch("tools.delegate_tool._load_config")
+    @patch("tools.delegate_tool._resolve_delegation_credentials")
+    def test_top_level_override_applies_to_single_task(self, mock_creds, mock_cfg):
+        mock_cfg.return_value = {
+            "max_iterations": 45,
+            "model": "deepseek-flash",
+            "provider": "deepseek",
+        }
+        mock_creds.side_effect = [
+            {
+                "model": "deepseek-flash",
+                "provider": "deepseek",
+                "base_url": "https://api.deepseek.com/v1",
+                "api_key": "ds-key",
+                "api_mode": "chat_completions",
+            },
+            {
+                "model": "subq-savant-latest",
+                "provider": "custom:subq",
+                "base_url": "https://api.subq.ai/v1",
+                "api_key": "subq-key",
+                "api_mode": "chat_completions",
+            },
+        ]
+        parent = _make_mock_parent(depth=0)
+
+        with patch("run_agent.AIAgent") as MockAgent:
+            mock_child = MagicMock()
+            mock_child.run_conversation.return_value = {
+                "final_response": "done",
+                "completed": True,
+                "api_calls": 1,
+            }
+            MockAgent.return_value = mock_child
+
+            delegate_task(
+                goal="single task",
+                provider="custom:subq",
+                model="subq-savant-latest",
+                parent_agent=parent,
+            )
+
+        kwargs = MockAgent.call_args.kwargs
+        self.assertEqual(kwargs["model"], "subq-savant-latest")
+        self.assertEqual(kwargs["provider"], "custom:subq")
+
+
 class TestDelegationProviderIntegration(unittest.TestCase):
+
     """Integration tests: delegation config → _run_single_child → AIAgent construction."""
 
     @patch("tools.delegate_tool._load_config")
