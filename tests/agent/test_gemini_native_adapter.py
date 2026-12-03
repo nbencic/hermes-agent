@@ -408,3 +408,39 @@ def test_explicit_max_tokens_is_respected():
 
     req = build_gemini_request(messages=[{"role": "user", "content": "hi"}], max_tokens=4096)
     assert req["generationConfig"]["maxOutputTokens"] == 4096
+
+
+def test_stream_function_call_resent_with_new_signature_is_not_duplicated():
+    """A functionCall re-sent under a new call_key must not emit its args twice.
+
+    Gemini attaches thoughtSignature to the final functionCall part and can
+    shift part indices between events, so the adapter's slot key changes
+    mid-call. Emitting the full JSON again concatenates two objects into
+    unparseable tool arguments (seen with gemini-4-hydrogen).
+    """
+    from agent.gemini_native_adapter import translate_stream_event
+
+    def event(part):
+        return {"candidates": [{"content": {"parts": [part]}}]}
+
+    call = {"functionCall": {"name": "read_file", "args": {"path": "~/x.md", "limit": 500}}}
+    indices: dict = {}
+
+    first = translate_stream_event(event(dict(call)), "gemini-4-hydrogen", indices)
+    second = translate_stream_event(
+        event({**call, "thoughtSignature": "sig-abc"}), "gemini-4-hydrogen", indices
+    )
+
+    def emitted_args(chunks):
+        out = []
+        for chunk in chunks:
+            delta = chunk.choices[0].delta
+            tool_calls = getattr(delta, "tool_calls", None)
+            if tool_calls:
+                out.append(tool_calls[0].function.arguments)
+        return out
+
+    expected = json.dumps({"path": "~/x.md", "limit": 500}, ensure_ascii=False, sort_keys=True)
+    assert emitted_args(first) == [expected]
+    assert emitted_args(second) == [""]
+    assert len(indices) == 1
