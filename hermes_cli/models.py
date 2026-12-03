@@ -236,25 +236,15 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "gemini-2.5-pro",
     ],
     "gemini": [
-        # Verified against the live AI Studio /v1beta/models catalog
-        # (GOOGLE_API_KEY) on 2026-12-03. Text chat models only; image,
-        # TTS, live and embedding variants are excluded. models.dev entries
-        # are merged on top at picker time, so this is the offline fallback.
-        "gemini-3.8-flash",
-        "gemini-3.7-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-pro-preview",
-        "gemini-3.1-flash-lite",
-        # Gemini 4 family: live on the account but not in the public
-        # models.dev catalog for every user, so curate them explicitly.
+        # Only the newest generation and the one before it, verified against
+        # the live AI Studio catalog on 2026-12-03. Text chat models only.
+        # models.dev entries are merged on top at picker time; this list is
+        # the offline fallback.
         "gemini-4-hydrogen",
         "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-4-argon",
-        "gemini-pro-latest",
-        "gemini-flash-latest",
+        "gemini-3.8-flash",
     ],
     "google-gemini-cli": [
         "gemini-3.1-pro-preview",
@@ -2163,6 +2153,24 @@ _MODELS_DEV_PREFERRED: frozenset[str] = frozenset({
     "gemini",
     "google",
 })
+
+
+# Gemini generations kept in the pickers: the newest generation and the one
+# before it (verified against the live AI Studio catalog on 2026-12-03).
+_GEMINI_KEPT_PREFIXES = ("gemini-4-", "gemini-3.8")
+
+
+def filter_gemini_generations(model_ids: list[str]) -> list[str]:
+    """Keep only the newest Gemini generation and the generation before it.
+
+    Returns the input unchanged when the filter would empty the list (e.g. a
+    future rename), so a picker never loses every model.
+    """
+    kept = [
+        m for m in model_ids
+        if str(m).lower().startswith(_GEMINI_KEPT_PREFIXES)
+    ]
+    return kept or list(model_ids)
 
 
 def _merge_with_models_dev(provider: str, curated: list[str]) -> list[str]:
