@@ -5,6 +5,7 @@ from unittest.mock import patch, MagicMock
 
 from hermes_cli.auth import PROVIDER_REGISTRY, resolve_provider, resolve_api_key_provider_credentials
 from hermes_cli.models import _PROVIDER_MODELS, _PROVIDER_LABELS, _PROVIDER_ALIASES, normalize_provider
+from hermes_cli.models import filter_gemini_generations
 from hermes_cli.model_normalize import normalize_model_for_provider, detect_vendor
 from agent.model_metadata import get_model_context_length
 from agent.models_dev import PROVIDER_TO_MODELS_DEV, list_agentic_models, _NOISE_PATTERNS
@@ -354,3 +355,23 @@ class TestGeminiModelsDev:
         assert "gemma-3-27b-it" not in result
         assert "gemini-1.5-pro" not in result
         assert "gemini-2.0-flash" not in result
+
+
+# ── Generation filter (pickers keep the last two generations) ──
+
+class TestGeminiGenerationFilter:
+    def test_keeps_latest_and_previous_generation(self):
+        ids = [
+            "gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-3.5-flash",
+            "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-hydrogen",
+            "gemini-flash-latest",
+        ]
+        assert filter_gemini_generations(ids) == ["gemini-3.8-flash", "gemini-4-hydrogen"]
+
+    def test_falls_back_when_nothing_matches(self):
+        ids = ["gemini-2.5-pro", "gemini-3.1-pro-preview"]
+        assert filter_gemini_generations(ids) == ids
+
+    def test_curated_list_survives_the_filter(self):
+        curated = _PROVIDER_MODELS["gemini"]
+        assert filter_gemini_generations(curated) == curated

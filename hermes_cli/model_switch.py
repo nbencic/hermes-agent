@@ -1240,6 +1240,7 @@ def list_authenticated_providers(
         OPENROUTER_MODELS, _PROVIDER_MODELS,
         _MODELS_DEV_PREFERRED, _merge_with_models_dev, cached_provider_model_ids,
         get_curated_nous_model_ids, _HIDDEN_PICKER_PROVIDERS,
+        filter_gemini_generations,
     )
 
     results: List[dict] = []
@@ -1425,6 +1426,8 @@ def list_authenticated_providers(
             model_ids = curated.get(hermes_id, [])
             if hermes_id in _MODELS_DEV_PREFERRED:
                 model_ids = _merge_with_models_dev(hermes_id, model_ids)
+        if hermes_id == "gemini":
+            model_ids = filter_gemini_generations(model_ids)
         total = len(model_ids)
         top = model_ids[:max_models]
 
