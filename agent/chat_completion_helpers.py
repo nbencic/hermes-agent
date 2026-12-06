@@ -889,7 +889,17 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
             reasoning_text = combined or None
 
     if reasoning_text and agent.verbose_logging:
-        logging.debug(f"Captured reasoning ({len(reasoning_text)} chars): {reasoning_text}")
+        from agent.agent_runtime_helpers import reasoning_is_opaque
+
+        if reasoning_is_opaque(reasoning_text):
+            # Encrypted chain of thought (SubQ rt1.*) has nothing readable
+            # in it; log its size only, never the blob.
+            logging.debug(
+                "Captured reasoning (%d chars, encrypted) — not shown",
+                len(reasoning_text),
+            )
+        else:
+            logging.debug(f"Captured reasoning ({len(reasoning_text)} chars): {reasoning_text}")
 
     if reasoning_text and agent.reasoning_callback:
         # Skip callback when streaming is active — reasoning was already
@@ -901,10 +911,20 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
         # Any reasoning that wasn't shown during streaming is caught by the
         # CLI post-response display fallback (cli.py _reasoning_shown_this_turn).
         if not agent.stream_delta_callback and not agent._stream_callback:
-            try:
-                agent.reasoning_callback(reasoning_text)
-            except Exception:
-                pass
+            from agent.agent_runtime_helpers import reasoning_is_opaque
+
+            if reasoning_is_opaque(reasoning_text):
+                # Encrypted chain of thought (SubQ rt1.* blobs) is unreadable
+                # by a human; show a generic indicator instead of the blob.
+                try:
+                    agent.reasoning_callback("Thinking…")
+                except Exception:
+                    pass
+            else:
+                try:
+                    agent.reasoning_callback(reasoning_text)
+                except Exception:
+                    pass
 
     # Sanitize surrogates from API response — some models (e.g. Kimi/GLM via Ollama)
     # can return invalid surrogate code points that crash json.dumps() on persist.

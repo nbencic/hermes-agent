@@ -4108,6 +4108,7 @@ class AIAgent:
                         pass
                 self._record_streamed_assistant_text(tail)
         self._current_streamed_assistant_text = ""
+        self._opaque_reasoning_announced = False
 
     def _record_streamed_assistant_text(self, text: str) -> None:
         """Accumulate visible assistant text emitted through stream callbacks."""
@@ -4202,13 +4203,26 @@ class AIAgent:
             self._record_streamed_assistant_text(text)
 
     def _fire_reasoning_delta(self, text: str) -> None:
-        """Fire reasoning callback if registered."""
+        """Fire reasoning callback if registered.
+
+        Opaque (encrypted) reasoning is replaced by a single generic
+        "Thinking…" indicator per model call: the text is unreadable, but the
+        UI should still show that the model is working.
+        """
         cb = self.reasoning_callback
-        if cb is not None:
-            try:
-                cb(text)
-            except Exception:
-                pass
+        if cb is None:
+            return
+        from agent.agent_runtime_helpers import reasoning_is_opaque
+
+        if reasoning_is_opaque(text):
+            if getattr(self, "_opaque_reasoning_announced", False):
+                return
+            self._opaque_reasoning_announced = True
+            text = "Thinking…"
+        try:
+            cb(text)
+        except Exception:
+            pass
 
     def _fire_tool_gen_started(self, tool_name: str) -> None:
         """Notify display layer that the model is generating tool call arguments.
