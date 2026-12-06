@@ -522,6 +522,30 @@ def classify_api_error(
     provider_lower = (provider or "").strip().lower()
     model_lower = (model or "").strip().lower()
 
+    # ── 0. Structured provider-error taxonomy ───────────────────────
+    # Code/param fields from the error body outrank message substrings.
+    # Only conformance-backed parameter rejections are handled here: they
+    # are deterministic format errors, so retrying the same payload or
+    # switching provider cannot help. Status-driven recovery (429, 401,
+    # 404, context overflow) stays with the pipeline below, unchanged.
+    try:
+        from agent.provider_conformance import conformance_action
+
+        _decision = conformance_action(error, provider=provider_lower)
+    except Exception:
+        _decision = None
+    if _decision is not None and _decision.action in {"strip_param", "disable_reasoning"}:
+        return ClassifiedError(
+            reason=FailoverReason.format_error,
+            status_code=status_code,
+            provider=provider,
+            model=model,
+            message=_extract_message(error, body),
+            retryable=False,
+            should_fallback=False,
+            error_context={"param": _decision.param, "basis": _decision.basis},
+        )
+
     def _result(reason: FailoverReason, **overrides) -> ClassifiedError:
         defaults = {
             "reason": reason,

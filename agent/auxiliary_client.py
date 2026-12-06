@@ -2533,6 +2533,22 @@ def _is_unsupported_parameter_error(exc: Exception, param: str) -> bool:
     param_lower = (param or "").lower()
     if not param_lower:
         return False
+    # Structured first: the error body names code/param explicitly, which is
+    # more reliable than wording. SubQ and Gemini say "Unsupported value:
+    # 'temperature' must be 1." — no "unsupported parameter" marker, so the
+    # substring path below misses it. Unknown shapes defer to that path.
+    try:
+        from agent.provider_conformance import ConformanceAction, conformance_action
+
+        decision = conformance_action(exc, log=False)
+        if (
+            decision is not None
+            and decision.action == ConformanceAction.STRIP_PARAM
+            and (decision.param or "").lower() == param_lower
+        ):
+            return True
+    except Exception:
+        pass
     err_lower = str(exc).lower()
     if param_lower not in err_lower:
         return False
