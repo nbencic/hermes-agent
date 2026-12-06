@@ -1132,10 +1132,22 @@ def _skill_should_show(
     return True
 
 
+def _skills_index_budget() -> int:
+    """Byte budget for the rendered skills index (0 = unlimited)."""
+    try:
+        from hermes_cli.config import load_config
+
+        raw = (load_config().get("skills") or {}).get("index_budget_bytes", 8192)
+        return max(0, int(raw))
+    except Exception:
+        return 8192
+
+
 def build_skills_system_prompt(
     available_tools: "set[str] | None" = None,
     available_toolsets: "set[str] | None" = None,
     compact_categories: "frozenset[str] | None" = None,
+    index_budget_bytes: "int | None" = None,
 ) -> str:
     """Build a compact skill index for the system prompt.
 
@@ -1156,12 +1168,20 @@ def build_skills_system_prompt(
     the rendered index. Nothing is ever hidden: every skill name stays
     visible and loadable via ``skill_view`` / ``skills_list``; only the
     descriptions are dropped, and a footer note explains the demotion.
+
+    ``index_budget_bytes`` caps the rendered index size (``skills.
+    index_budget_bytes`` in config.yaml, 0 = unlimited). Over budget, the
+    largest categories are demoted to names-only first, so every skill name
+    stays visible while the per-call prompt cost stays bounded.
     """
     skills_dir = get_skills_dir()
     external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
 
     if not skills_dir.exists() and not external_dirs:
         return ""
+
+    # Resolve the budget once so both the cache key and the render agree.
+    _budget = _skills_index_budget() if index_budget_bytes is None else max(0, int(index_budget_bytes))
 
     # ── Layer 1: in-process LRU cache ─────────────────────────────────
     # Include the resolved platform so per-platform disabled-skill lists
@@ -1181,6 +1201,7 @@ def build_skills_system_prompt(
         _platform_hint,
         tuple(sorted(disabled)),
         tuple(sorted(compact_categories or ())),
+        _budget,
     )
     with _SKILLS_PROMPT_CACHE_LOCK:
         cached = _SKILLS_PROMPT_CACHE.get(cache_key)
@@ -1339,27 +1360,68 @@ def build_skills_system_prompt(
     if not skills_by_category:
         result = ""
     else:
-        index_lines = []
+        # Build per-category line groups first so the budget pass can demote
+        # one category at a time without re-scanning every skill.
+        category_lines: dict[str, list[str]] = {}
         for category in sorted(skills_by_category.keys()):
             # Deduplicate and sort skills within each category
             seen = set()
+            lines: list[str] = []
             if category in demoted:
                 names = sorted({name for name, _ in skills_by_category[category]})
-                index_lines.append(f"  {category} [names only]: {', '.join(names)}")
+                lines.append(f"  {category} [names only]: {', '.join(names)}")
+                category_lines[category] = lines
                 continue
             cat_desc = category_descriptions.get(category, "")
             if cat_desc:
-                index_lines.append(f"  {category}: {cat_desc}")
+                lines.append(f"  {category}: {cat_desc}")
             else:
-                index_lines.append(f"  {category}:")
+                lines.append(f"  {category}:")
             for name, desc in sorted(skills_by_category[category], key=lambda x: x[0]):
                 if name in seen:
                     continue
                 seen.add(name)
                 if desc:
-                    index_lines.append(f"    - {name}: {desc}")
+                    lines.append(f"    - {name}: {desc}")
                 else:
-                    index_lines.append(f"    - {name}")
+                    lines.append(f"    - {name}")
+            category_lines[category] = lines
+
+        # Size budget: demote the largest categories to names-only until the
+        # rendered index fits. Deterministic order (bytes desc, then name) so
+        # the same skill set always renders the same index.
+        _budget_demoted = False
+        if _budget:
+            _size = sum(len(line) + 1 for lines in category_lines.values() for line in lines)
+            if _size > _budget:
+                _budget_demoted = True
+                _candidates = sorted(
+                    (cat for cat in category_lines if cat not in demoted),
+                    key=lambda cat: (
+                        -sum(len(line) + 1 for line in category_lines[cat][1:]),
+                        cat,
+                    ),
+                )
+                for _cat in _candidates:
+                    if _size <= _budget:
+                        break
+                    _names = sorted({name for name, _ in skills_by_category[_cat]})
+                    _new_line = f"  {_cat} [names only]: {', '.join(_names)}"
+                    _old_size = sum(len(line) + 1 for line in category_lines[_cat])
+                    _new_size = len(_new_line) + 1
+                    category_lines[_cat] = [_new_line]
+                    _size -= _old_size - _new_size
+
+        if _budget_demoted:
+            hidden_note += (
+                "\n(Some categories are marked [names only] to keep this index "
+                "within its size budget; those skills still load normally with "
+                "skill_view(name).)"
+            )
+
+        index_lines = [
+            line for category in sorted(category_lines) for line in category_lines[category]
+        ]
 
         result = (
             "## Skills (mandatory)\n"

@@ -324,6 +324,45 @@ class TestBuildSkillsSystemPrompt:
         full = build_skills_system_prompt()
         assert "Write threads" in full
 
+    def test_index_budget_demotes_largest_category_but_keeps_names(
+        self, monkeypatch, tmp_path
+    ):
+        """Over budget: descriptions go, every skill NAME stays loadable."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        for i in range(20):
+            d = tmp_path / "skills" / "big-cat" / f"skill-{i:02d}"
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(
+                f"---\nname: skill-{i:02d}\ndescription: Long description number {i} for the big category\n---\n"
+            )
+        d = tmp_path / "skills" / "small-cat" / "tiny-skill"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            "---\nname: tiny-skill\ndescription: Tiny description\n---\n"
+        )
+
+        full = build_skills_system_prompt(index_budget_bytes=0)
+        budgeted = build_skills_system_prompt(index_budget_bytes=900)
+
+        assert len(budgeted) < len(full)
+        # Every name survives the demotion.
+        for i in range(20):
+            assert f"skill-{i:02d}" in budgeted
+        assert "tiny-skill" in budgeted
+        # The big category lost its descriptions, the small one kept them.
+        assert "Long description number" not in budgeted
+        assert "Tiny description" in budgeted
+        # Disclosure note explains how to load the demoted ones.
+        assert "names only" in budgeted and "skill_view" in budgeted
+
+    def test_index_budget_zero_keeps_full_index(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        d = tmp_path / "skills" / "cat" / "one"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text("---\nname: one\ndescription: One skill\n---\n")
+        result = build_skills_system_prompt(index_budget_bytes=0)
+        assert "One skill" in result
+
     def test_excludes_incompatible_platform_skills(self, monkeypatch, tmp_path):
         """Skills with platforms: [macos] should not appear on Linux."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

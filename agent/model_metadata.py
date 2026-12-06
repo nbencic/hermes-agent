@@ -111,6 +111,10 @@ _MODEL_CACHE_TTL = 3600
 _endpoint_model_metadata_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
 _endpoint_model_metadata_cache_time: Dict[str, float] = {}
 _ENDPOINT_MODEL_CACHE_TTL = 300
+# Negative probe cache: a custom endpoint that just failed every context
+# probe is not retried until this TTL expires (see get_model_context_length).
+_PROBE_DOWN_TTL_SECONDS = 120.0
+_probe_down_at: Dict[str, float] = {}
 
 
 def _get_model_metadata_cache_path() -> Path:
@@ -1771,24 +1775,42 @@ def get_model_context_length(
     # returns 128k) instead of the model's full context (400k).  models.dev
     # has the correct per-provider values and is checked at step 5+.
     if _is_custom_endpoint(base_url) and not _is_known_provider_base_url(base_url):
-        context_length = _resolve_endpoint_context_length(model, base_url, api_key=api_key)
+        # A probe that just failed is not retried on every call. The desktop
+        # backend hosts many sessions in one process, so each agent init used
+        # to re-pay the endpoint timeouts for an endpoint that is simply down.
+        # The negative result is kept for _PROBE_DOWN_TTL_SECONDS and cleared
+        # as soon as any probe succeeds.
+        _probe_key = _normalize_base_url(base_url)
+        _probe_down = (
+            time.time() - _probe_down_at.get(_probe_key, 0.0)
+        ) < _PROBE_DOWN_TTL_SECONDS
+        context_length = (
+            None
+            if _probe_down
+            else _resolve_endpoint_context_length(model, base_url, api_key=api_key)
+        )
         if context_length is not None:
+            _probe_down_at.pop(_probe_key, None)
             return context_length
         if not _is_known_provider_base_url(base_url):
-            # 2b. Ollama native /api/show — any URL might be an Ollama server
-            # (local, cloud, or custom hosting).  Non-Ollama servers return
-            # 404/405 quickly.  Fall through on failure.
-            ctx = _query_ollama_api_show(model, base_url, api_key=api_key)
-            if ctx is not None:
-                save_context_length(model, base_url, ctx)
-                return ctx
-            # 3. Try querying local server directly
-            if is_local_endpoint(base_url):
-                local_ctx = _query_local_context_length(model, base_url, api_key=api_key)
-                if local_ctx and local_ctx > 0:
-                    if provider != "lmstudio":
-                        save_context_length(model, base_url, local_ctx)
-                    return local_ctx
+            if not _probe_down:
+                # 2b. Ollama native /api/show — any URL might be an Ollama server
+                # (local, cloud, or custom hosting).  Non-Ollama servers return
+                # 404/405 quickly.  Fall through on failure.
+                ctx = _query_ollama_api_show(model, base_url, api_key=api_key)
+                if ctx is not None:
+                    _probe_down_at.pop(_probe_key, None)
+                    save_context_length(model, base_url, ctx)
+                    return ctx
+                # 3. Try querying local server directly
+                if is_local_endpoint(base_url):
+                    local_ctx = _query_local_context_length(model, base_url, api_key=api_key)
+                    if local_ctx and local_ctx > 0:
+                        _probe_down_at.pop(_probe_key, None)
+                        if provider != "lmstudio":
+                            save_context_length(model, base_url, local_ctx)
+                        return local_ctx
+                _probe_down_at[_probe_key] = time.time()
             logger.info(
                 "Could not detect context length for model %r at %s — "
                 "defaulting to %s tokens (probe-down). Set model.context_length "

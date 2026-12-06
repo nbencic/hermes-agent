@@ -1823,6 +1823,10 @@ DEFAULT_CONFIG = {
     # always goes to ~/.hermes/skills/.
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
+        # Byte budget for the skills index in the system prompt. Over budget,
+        # the largest categories are listed names-only (every skill stays
+        # loadable via skill_view). 0 disables the limit.
+        "index_budget_bytes": 8192,
         # Substitute ${HERMES_SKILL_DIR} and ${HERMES_SESSION_ID} in SKILL.md
         # content with the absolute skill directory and the active session id
         # before the agent sees it.  Lets skill authors reference bundled
