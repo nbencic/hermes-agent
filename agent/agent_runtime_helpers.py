@@ -1420,6 +1420,28 @@ def anthropic_prompt_cache_policy(
 
 
 
+def reasoning_is_opaque(text: str) -> bool:
+    """True when reasoning text is an encrypted/opaque blob, not prose.
+
+    SubQ streams its chain of thought encrypted (``rt1.*`` tokens), so there
+    is nothing a human can read. Detected by shape rather than by provider so
+    a readable reasoning text is never hidden: either the documented ``rt1.``
+    prefix or one long whitespace-free base64-ish token.
+    """
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("rt1."):
+        return True
+    return (
+        len(stripped) >= 64
+        and not any(ch.isspace() for ch in stripped)
+        and all(ch.isalnum() or ch in "+/=_-" for ch in stripped)
+    )
+
+
 def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: bool) -> Any:
     from agent.auxiliary_client import _validate_base_url, _validate_proxy_env_urls
     # Treat client_kwargs as read-only. Callers pass agent._client_kwargs (or shallow
