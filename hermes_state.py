@@ -596,7 +596,12 @@ CREATE INDEX IF NOT EXISTS idx_compression_locks_expires ON compression_locks(ex
 DEFERRED_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_messages_session_active
     ON messages(session_id, active, timestamp);
+-- Partial index for tool-usage ranking (tools/tool_search.py eager set):
+-- only tool-result rows carry a name, so the index stays small.
+CREATE INDEX IF NOT EXISTS idx_messages_tool_name
+    ON messages(tool_name) WHERE tool_name IS NOT NULL;
 """
+
 
 FTS_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(

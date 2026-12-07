@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -68,6 +69,11 @@ class ToolSearchConfig:
     threshold_pct: float  # 0..100 — only used when enabled == "auto"
     search_default_limit: int
     max_search_limit: int
+    # Deferrable tools kept eager: an explicit allowlist plus up to
+    # ``eager_limit`` more ranked by recorded usage. Everything else is
+    # discovered through tool_search.
+    eager_limit: int = 8
+    eager_tools: tuple = ()
 
     @classmethod
     def from_raw(cls, raw: Any) -> "ToolSearchConfig":
@@ -106,11 +112,21 @@ class ToolSearchConfig:
         search_default_limit = max(1, min(max_search_limit,
                                           _safe_int(raw.get("search_default_limit"), 5)))
 
+        eager_limit = max(0, min(50, _safe_int(raw.get("eager_limit"), 8)))
+        raw_eager = raw.get("eager_tools")
+        eager_tools = (
+            tuple(str(name).strip() for name in raw_eager if str(name).strip())
+            if isinstance(raw_eager, (list, tuple))
+            else ()
+        )
+
         return cls(
             enabled=enabled,
             threshold_pct=threshold_pct,
             search_default_limit=search_default_limit,
             max_search_limit=max_search_limit,
+            eager_limit=eager_limit,
+            eager_tools=eager_tools,
         )
 
 
@@ -526,6 +542,90 @@ class AssemblyResult:
     threshold_tokens: int = 0
 
 
+# ---------------------------------------------------------------------------
+# Eager set: send what is used the most, let the rest be discovered
+# ---------------------------------------------------------------------------
+
+_USAGE_CACHE: Dict[str, Any] = {"at": 0.0, "counts": {}}
+_USAGE_CACHE_TTL = 300.0
+
+
+def recent_tool_usage_counts(window_days: int = 30) -> Dict[str, int]:
+    """Tool name → call count from this profile's recent session history.
+
+    Feeds the eager-set ranking ("send what we use the most"). Cached for
+    five minutes per process. Any failure returns ``{}``: usage ranking is an
+    optimisation, never a reason for tool assembly to block or raise.
+    """
+    now = time.time()
+    if now - float(_USAGE_CACHE.get("at") or 0.0) < _USAGE_CACHE_TTL:
+        return dict(_USAGE_CACHE.get("counts") or {})
+
+    counts: Dict[str, int] = {}
+    try:
+        import sqlite3
+
+        from hermes_constants import get_hermes_home
+
+        db_path = get_hermes_home() / "state.db"
+        if db_path.exists():
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)
+            try:
+                rows = conn.execute(
+                    "SELECT tool_name, COUNT(*) FROM messages "
+                    "WHERE tool_name IS NOT NULL AND timestamp >= ? "
+                    "GROUP BY tool_name",
+                    (now - window_days * 86400,),
+                ).fetchall()
+            finally:
+                conn.close()
+            counts = {str(name): int(n) for name, n in rows if name}
+    except Exception as exc:  # noqa: BLE001 - usage stats are best-effort
+        logger.debug("tool usage ranking unavailable: %s", exc)
+        counts = {}
+
+    _USAGE_CACHE["at"] = now
+    _USAGE_CACHE["counts"] = counts
+    return dict(counts)
+
+
+def _tool_name(td: Dict[str, Any]) -> str:
+    return str((td.get("function") or {}).get("name") or "")
+
+
+def split_eager_tools(
+    deferrable: List[Dict[str, Any]],
+    config: ToolSearchConfig,
+    *,
+    usage_counts: Optional[Dict[str, int]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split deferrable tools into (kept eager, must be discovered).
+
+    ``eager_tools`` always stay eager. Up to ``eager_limit`` more stay when
+    recent usage proves they are used; a tool with no recorded usage is left
+    to ``tool_search``. Deterministic: rank by count desc, then name.
+    """
+    if not deferrable:
+        return [], []
+
+    explicit_names = set(config.eager_tools)
+    explicit = [td for td in deferrable if _tool_name(td) in explicit_names]
+    rest = [td for td in deferrable if _tool_name(td) not in explicit_names]
+
+    if config.eager_limit <= 0 or not rest:
+        return explicit, rest
+
+    counts = usage_counts if usage_counts is not None else recent_tool_usage_counts()
+    ranked = sorted(
+        rest, key=lambda td: (-counts.get(_tool_name(td), 0), _tool_name(td))
+    )
+    keep = [
+        td for td in ranked[: config.eager_limit] if counts.get(_tool_name(td), 0) > 0
+    ]
+    keep_names = {_tool_name(td) for td in keep}
+    return explicit + keep, [td for td in rest if _tool_name(td) not in keep_names]
+
+
 def assemble_tool_defs(
     tool_defs: List[Dict[str, Any]],
     *,
@@ -552,6 +652,13 @@ def assemble_tool_defs(
                 if (td.get("function") or {}).get("name") not in BRIDGE_TOOL_NAMES]
 
     visible, deferrable = classify_tools(incoming)
+    if not deferrable:
+        return AssemblyResult(tool_defs=incoming, activated=False)
+
+    # Send what we use the most: explicit eager tools plus the ones recent
+    # usage proves are hot. The rest is discovered through tool_search.
+    eager, deferrable = split_eager_tools(deferrable, config)
+    visible = visible + eager
     if not deferrable:
         return AssemblyResult(tool_defs=incoming, activated=False)
 

@@ -2219,6 +2219,12 @@ DEFAULT_CONFIG = {
             "search_default_limit": 5,
             # Hard upper bound the model can request via ``limit``. Range 1..50.
             "max_search_limit": 20,
+            # Deferrable tools kept eager: names listed here always stay in
+            # the tools array, plus up to ``eager_limit`` more ranked by
+            # recorded usage from this profile's session history. Everything
+            # else is discovered through tool_search. 0 = no usage ranking.
+            "eager_limit": 8,
+            "eager_tools": [],
         },
     },
 
