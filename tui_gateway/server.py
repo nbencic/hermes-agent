@@ -176,6 +176,10 @@ _LONG_HANDLERS = frozenset(
     {
         "browser.manage",
         "cli.exec",
+        # credits.balance does a first-import of the provider/usage chain plus a
+        # synchronous HTTP fetch; on the main dispatch thread it delayed
+        # session.resume by ~3.4s on every desktop launch.
+        "credits.balance",
         "plugins.manage",
         "session.branch",
         "session.compress",
