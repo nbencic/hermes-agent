@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { latestSessionTodos, parseTodos } from './todos'
+import { latestSessionTodos, parseTodos, shouldHydrateTodos } from './todos'
 
 describe('parseTodos', () => {
   it('parses todo arrays with valid ids, content, and statuses', () => {
@@ -76,5 +76,24 @@ describe('latestSessionTodos', () => {
   it('returns null when no todo tool calls exist', () => {
     expect(latestSessionTodos([{ parts: [{ type: 'text', text: 'hi' }] }])).toBeNull()
     expect(latestSessionTodos([])).toBeNull()
+  })
+})
+
+describe('shouldHydrateTodos', () => {
+  const open = [{ content: 'Still working', id: 'a', status: 'in_progress' as const }]
+  const finished = [{ content: 'Done', id: 'a', status: 'completed' as const }]
+
+  it('seeds history only while the session is running', () => {
+    expect(shouldHydrateTodos(open, true)).toBe(true)
+  })
+
+  it('never resurrects a checklist when reopening an idle session', () => {
+    expect(shouldHydrateTodos(open, false)).toBe(false)
+    expect(shouldHydrateTodos(finished, false)).toBe(false)
+  })
+
+  it('does not seed a finished plan even mid-run', () => {
+    expect(shouldHydrateTodos(finished, true)).toBe(false)
+    expect(shouldHydrateTodos(null, true)).toBe(false)
   })
 })

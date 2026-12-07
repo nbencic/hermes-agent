@@ -74,6 +74,17 @@ export function todosFromMessageContent(content: unknown): null | TodoItem[] {
   return latest
 }
 
+/** A list is active while any item can still change (pending/in_progress). */
+export const todoListActive = (todos: readonly TodoItem[]) =>
+  todos.some(t => t.status === 'pending' || t.status === 'in_progress')
+
+/** Whether history hydration should seed the live checklist. Only while the
+ *  session is actually running: an idle reopen must never resurrect a plan
+ *  (finished, abandoned, or half-updated) above the composer. */
+export function shouldHydrateTodos(todos: null | TodoItem[], sessionRunning: boolean): boolean {
+  return Boolean(sessionRunning && todos && todoListActive(todos))
+}
+
 /** Current todo state for a whole transcript — the last list wins. */
 export function latestSessionTodos(messages: readonly { parts?: unknown }[]): null | TodoItem[] {
   for (let i = messages.length - 1; i >= 0; i -= 1) {

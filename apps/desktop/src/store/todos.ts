@@ -1,20 +1,19 @@
 import { atom } from 'nanostores'
 
-import type { TodoItem } from '@/lib/todos'
+import { todoListActive, type TodoItem } from '@/lib/todos'
+
+export { todoListActive }
 
 /**
  * Live todo list per runtime session, rendered by the composer status stack
  * (the inline transcript panel is gone). Fed from two places:
  *
  * - live `todo` tool events (use-message-stream)
- * - stored-session hydration (desktop-controller) — but only when the list is
- *   still in flight, so reopening an old chat doesn't pin its finished plan
- *   above the composer forever.
+ * - stored-session hydration (desktop-controller) — only while the session is
+ *   still running, so reopening an old chat never pins its plan above the
+ *   composer again.
  */
 export const $todosBySession = atom<Record<string, TodoItem[]>>({})
-
-export const todoListActive = (todos: readonly TodoItem[]) =>
-  todos.some(t => t.status === 'pending' || t.status === 'in_progress')
 
 // Once a list finishes (every item completed/cancelled), the final state
 // lingers just long enough to see the last checkmark land, then the group
