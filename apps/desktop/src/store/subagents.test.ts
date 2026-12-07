@@ -6,6 +6,7 @@ import {
   buildSubagentTree,
   clearSessionSubagents,
   pruneDelegateFallbackSubagents,
+  reconcileSubagents,
   upsertSubagent
 } from './subagents'
 
@@ -107,5 +108,30 @@ describe('subagent store', () => {
 
     expect($subagentsBySession.get().s1).toBeUndefined()
     expect($subagentsBySession.get().s2).toHaveLength(1)
+  })
+
+  it('reconciles running rows the backend no longer reports as active', () => {
+    upsertSubagent('s1', { goal: 'live', status: 'running', subagent_id: 'a1', task_index: 0 })
+    upsertSubagent('s1', { goal: 'stale', status: 'running', subagent_id: 'a2', task_index: 1 })
+    upsertSubagent('s1', { goal: 'finished', status: 'completed', subagent_id: 'a3', task_index: 2 })
+
+    reconcileSubagents('s1', ['a1'])
+
+    const byId = Object.fromEntries(listFor('s1').map(item => [item.id, item]))
+    expect(byId.a1?.status).toBe('running')
+    expect(byId.a2?.status).toBe('interrupted')
+    expect(byId.a2?.currentTool).toBeUndefined()
+    expect(byId.a2?.stream.at(-1)?.text).toContain('No longer running')
+    expect(byId.a3?.status).toBe('completed')
+  })
+
+  it('reconcile leaves other sessions and empty stores untouched', () => {
+    upsertSubagent('s1', { goal: 'one', status: 'running', subagent_id: 'a1', task_index: 0 })
+
+    reconcileSubagents('s2', [])
+    expect(listFor('s1')[0]?.status).toBe('running')
+
+    reconcileSubagents('s1', [])
+    expect(listFor('s1')[0]?.status).toBe('interrupted')
   })
 })

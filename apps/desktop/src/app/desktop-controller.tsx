@@ -1037,7 +1037,7 @@ export function DesktopController() {
 
       {agentsOpen && (
         <Suspense fallback={null}>
-          <AgentsView onClose={closeOverlayToPreviousRoute} />
+          <AgentsView onClose={closeOverlayToPreviousRoute} requestGateway={requestGateway} />
         </Suspense>
       )}
 

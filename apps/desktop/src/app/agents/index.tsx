@@ -13,6 +13,7 @@ import { $activeSessionId } from '@/store/session'
 import {
   $subagentsBySession,
   buildSubagentTree,
+  reconcileSubagents,
   type SubagentNode,
   type SubagentStatus,
   type SubagentStreamEntry
@@ -73,12 +74,48 @@ function streamGlyph(entry: SubagentStreamEntry): ReactNode {
 
 interface AgentsViewProps {
   onClose: () => void
+  requestGateway?: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
 }
 
-export function AgentsView({ onClose }: AgentsViewProps) {
+interface DelegationStatus {
+  active?: { subagent_id?: string }[]
+}
+
+export function AgentsView({ onClose, requestGateway }: AgentsViewProps) {
   const { t } = useI18n()
   const activeSessionId = useStore($activeSessionId)
   const subagentsBySession = useStore($subagentsBySession)
+
+  // Reconcile on open: the gateway's delegation registry is the source of
+  // truth, so rows left "running" by a missed completion frame are closed.
+  // A failed fetch leaves the rows untouched.
+  useEffect(() => {
+    if (!requestGateway || !activeSessionId) {
+      return
+    }
+
+    let cancelled = false
+
+    void (async () => {
+      try {
+        const status = await requestGateway<DelegationStatus>('delegation.status', {})
+        if (cancelled) {
+          return
+        }
+
+        const activeIds = (status.active ?? [])
+          .map(item => String(item?.subagent_id ?? ''))
+          .filter(Boolean)
+        reconcileSubagents(activeSessionId, activeIds)
+      } catch {
+        // Overlay still renders the rows it has.
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [requestGateway, activeSessionId])
 
   const activeSubagents = useMemo(
     () => (activeSessionId ? (subagentsBySession[activeSessionId] ?? []) : []),
