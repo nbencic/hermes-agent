@@ -21,7 +21,7 @@ import {
   MESSAGING_SESSION_SOURCE_IDS,
   normalizeSessionSource
 } from '../lib/session-source'
-import { latestSessionTodos } from '../lib/todos'
+import { latestSessionTodos, shouldHydrateTodos, type TodoItem } from '../lib/todos'
 import { moveSessionDraft } from '../store/composer'
 import { migrateQueuedPrompts, syncServerQueue } from '../store/composer-queue'
 import { setCronFocusJobId, setCronJobs } from '../store/cron'
@@ -650,13 +650,16 @@ export function DesktopController() {
             storedSessionId
           )
 
-          // Seed the status stack's todo group from history — but only while
-          // the plan is still in flight, so reopening an old chat doesn't pin
-          // its finished todo list above the composer forever.
+          // Seed the status stack's todo group from history only while the
+          // session is actually running (e.g. switching windows mid-turn).
+          // Reopening an idle chat must never resurrect its checklist.
           const todos = latestSessionTodos(messages)
+          const running = $workingSessionIds
+            .get()
+            .some(id => id === storedSessionId || id === runtimeSessionId)
 
-          if (todos && todoListActive(todos)) {
-            setSessionTodos(runtimeSessionId, todos)
+          if (shouldHydrateTodos(todos, running)) {
+            setSessionTodos(runtimeSessionId, todos as TodoItem[])
           } else {
             clearSessionTodos(runtimeSessionId)
           }
