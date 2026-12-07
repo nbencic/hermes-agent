@@ -209,6 +209,49 @@ export function pruneDelegateFallbackSubagents(sid: string) {
   $subagentsBySession.set({ ...map, [sid]: next })
 }
 
+/** Mark non-terminal rows the backend no longer reports as active.
+ *
+ *  The gateway's delegation registry (``delegation.status``) is the source of
+ *  truth. A row left ``running`` after a missed ``subagent.complete`` frame
+ *  would otherwise spin forever; there is no timeout and terminal rows never
+ *  regress. Only call this with a successfully fetched active list.
+ */
+export function reconcileSubagents(sid: string, activeIds: readonly string[]) {
+  const map = $subagentsBySession.get()
+  const list = map[sid]
+
+  if (!list?.length) {
+    return
+  }
+
+  const active = new Set(activeIds)
+  const at = Date.now()
+  let changed = false
+  const next = list.map(item => {
+    if (TERMINAL.has(item.status) || active.has(item.id)) {
+      return item
+    }
+
+    changed = true
+
+    return {
+      ...item,
+      currentTool: undefined,
+      status: 'interrupted' as SubagentStatus,
+      updatedAt: at,
+      stream: appendStream(item.stream, {
+        at,
+        kind: 'progress' as SubagentStreamKind,
+        text: 'No longer running (reconciled with the backend).'
+      })
+    }
+  })
+
+  if (changed) {
+    $subagentsBySession.set({ ...map, [sid]: next })
+  }
+}
+
 export function upsertSubagent(sid: string, payload: SubagentPayload, createIfMissing = true, eventType?: string) {
   const map = $subagentsBySession.get()
   const list = map[sid] ?? []
