@@ -536,3 +536,71 @@ class TestRegression_ToolsetScoping:
         # core tools are never deferrable
         assert "terminal" not in names
 
+
+
+# ---------------------------------------------------------------------------
+# Eager set: send what we use the most, discover the rest
+# ---------------------------------------------------------------------------
+
+
+class TestEagerSet:
+    def test_config_parses_eager_fields(self):
+        from tools.tool_search import ToolSearchConfig
+        cfg = ToolSearchConfig.from_raw(
+            {"enabled": "auto", "eager_limit": 3,
+             "eager_tools": ["mcp_paper_write_html", "  "]}
+        )
+        assert cfg.eager_limit == 3
+        assert cfg.eager_tools == ("mcp_paper_write_html",)
+
+    def test_eager_limit_clamped(self):
+        from tools.tool_search import ToolSearchConfig
+        assert ToolSearchConfig.from_raw({"eager_limit": -5}).eager_limit == 0
+        assert ToolSearchConfig.from_raw({"eager_limit": 999}).eager_limit == 50
+
+    def test_explicit_eager_tool_always_kept(self):
+        from tools.tool_search import ToolSearchConfig, split_eager_tools
+        defs = [_td("mcp_a"), _td("mcp_b")]
+        cfg = ToolSearchConfig.from_raw({"eager_tools": ["mcp_b"], "eager_limit": 0})
+        eager, deferred = split_eager_tools(defs, cfg, usage_counts={})
+        assert [t["function"]["name"] for t in eager] == ["mcp_b"]
+        assert [t["function"]["name"] for t in deferred] == ["mcp_a"]
+
+    def test_usage_ranking_keeps_the_most_used(self):
+        from tools.tool_search import ToolSearchConfig, split_eager_tools
+        defs = [_td("mcp_a"), _td("mcp_b"), _td("mcp_c")]
+        cfg = ToolSearchConfig.from_raw({"eager_limit": 2})
+        eager, deferred = split_eager_tools(
+            defs, cfg, usage_counts={"mcp_c": 10, "mcp_a": 3, "mcp_b": 0}
+        )
+        assert [t["function"]["name"] for t in eager] == ["mcp_c", "mcp_a"]
+        assert [t["function"]["name"] for t in deferred] == ["mcp_b"]
+
+    def test_unused_tools_are_discovered_not_sent(self):
+        from tools.tool_search import ToolSearchConfig, split_eager_tools
+        defs = [_td("mcp_a"), _td("mcp_b")]
+        cfg = ToolSearchConfig.from_raw({"eager_limit": 8})
+        eager, deferred = split_eager_tools(defs, cfg, usage_counts={})
+        assert eager == []
+        assert len(deferred) == 2
+
+    def test_assembly_defers_all_but_the_most_used(self, monkeypatch):
+        from tools import tool_search as ts
+
+        monkeypatch.setattr(ts, "recent_tool_usage_counts", lambda: {"mcp_hot": 5})
+        monkeypatch.setattr(
+            ts, "classify_tools",
+            lambda defs: ([_td("terminal", "Run shell")], [_td("mcp_hot"), _td("mcp_cold")]),
+        )
+        result = ts.assemble_tool_defs(
+            [_td("terminal", "Run shell"), _td("mcp_hot"), _td("mcp_cold")],
+            context_length=1_000_000,
+            config=ts.ToolSearchConfig.from_raw(
+                {"enabled": "auto", "threshold_pct": 0, "eager_limit": 1}
+            ),
+        )
+        names = [t["function"]["name"] for t in result.tool_defs]
+        assert result.activated
+        assert "mcp_hot" in names       # most used stays eager
+        assert "mcp_cold" not in names  # discovered through tool_search
+        assert "tool_search" in names
