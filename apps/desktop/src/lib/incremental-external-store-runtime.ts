@@ -3,6 +3,8 @@ import {
   BaseAssistantRuntimeCore,
   ExternalStoreThreadListRuntimeCore,
   ExternalStoreThreadRuntimeCore,
+  fromThreadMessageLike,
+  generateId,
   hasUpcomingMessage
 } from '@assistant-ui/core/internal'
 import {
@@ -67,6 +69,7 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
 
     const self = this as unknown as {
       _assistantOptimisticId: null | string
+      _assistantOptimisticParentId: null | string
       _capabilities: object
       _messages: readonly ThreadMessage[]
       _notifyEventSubscribers: (event: string, payload: object) => void
@@ -122,6 +125,7 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
     if (self._assistantOptimisticId) {
       this.repository.deleteMessage(self._assistantOptimisticId)
       self._assistantOptimisticId = null
+      self._assistantOptimisticParentId = null
     }
 
     const messages = syncRepositoryIncrementally(this, store.messageRepository)
@@ -135,10 +139,21 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
     }
 
     if (hasUpcomingMessage(isRunning, messages)) {
-      self._assistantOptimisticId = this.repository.appendOptimisticMessage(messages.at(-1)?.id ?? null, {
-        role: 'assistant',
-        content: []
-      })
+      const parentId = messages.at(-1)?.id ?? null
+
+      // Same optimistic placeholder the upstream external-store runtime
+      // keeps: cached per parent, replaced when the parent changes.
+      if (!self._assistantOptimisticId || self._assistantOptimisticParentId !== parentId) {
+        const optimistic = fromThreadMessageLike(
+          { role: 'assistant', content: [], metadata: { isOptimistic: true } },
+          generateId(),
+          { type: 'running' }
+        )
+
+        self._assistantOptimisticId = optimistic.id
+        self._assistantOptimisticParentId = parentId
+        this.repository.addOrUpdateMessage(parentId, optimistic)
+      }
     }
 
     this.repository.resetHead(self._assistantOptimisticId ?? messages.at(-1)?.id ?? null)
